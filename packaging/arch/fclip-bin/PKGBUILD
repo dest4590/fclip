@@ -1,0 +1,28 @@
+# Maintainer: dest4590 <dest4590@gmail.com>
+pkgname=fclip-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Save the last moments of your game and trim clips (replay recorder)"
+arch=('x86_64')
+url="https://github.com/dest4590/fclip"
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'glibc' 'alsa-lib' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor'
+         'libxrandr' 'libxi' 'dbus' 'ffmpeg' 'gpu-screen-recorder' 'hicolor-icon-theme')
+optdepends=('xdg-desktop-portal: file dialogs'
+            'zenity: file dialogs without a portal'
+            'mpv: hardware-accelerated video preview in the trimmer')
+provides=('fclip')
+conflicts=('fclip' 'fclip-git')
+options=('!strip' '!debug')
+source=("https://github.com/dest4590/fclip/releases/download/v${pkgver}/fclip-${pkgver}-x86_64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cd "fclip-${pkgver}-x86_64"
+    install -Dm755 fclip "${pkgdir}/usr/bin/fclip"
+    install -Dm644 fclip.desktop "${pkgdir}/usr/share/applications/fclip.desktop"
+    install -Dm644 icon.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/fclip.png"
+    install -Dm644 fclip.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/fclip.svg"
+    install -Dm644 fclip-symbolic.svg "${pkgdir}/usr/share/icons/hicolor/symbolic/apps/fclip-symbolic.svg"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

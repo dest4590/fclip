@@ -1,0 +1,49 @@
+# Maintainer: dest4590 <dest4590@gmail.com>
+pkgname=fclip-git
+pkgver=@VERSION@.r1.g0000000
+pkgrel=1
+pkgdesc="Save the last moments of your game and trim clips (replay recorder, latest source)"
+arch=('x86_64')
+url="https://github.com/dest4590/fclip"
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'glibc' 'alsa-lib' 'libglvnd' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libx11' 'libxcursor'
+         'libxrandr' 'libxi' 'dbus' 'ffmpeg' 'gpu-screen-recorder' 'hicolor-icon-theme')
+makedepends=('cargo' 'git' 'pkgconf')
+optdepends=('xdg-desktop-portal: file dialogs'
+            'zenity: file dialogs without a portal'
+            'mpv: hardware-accelerated video preview in the trimmer')
+provides=('fclip')
+conflicts=('fclip' 'fclip-bin')
+options=('!lto')
+source=("fclip::git+https://github.com/dest4590/fclip.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd fclip
+    local version
+    version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+    printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd fclip
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd fclip
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --frozen --release
+}
+
+package() {
+    cd fclip
+    install -Dm755 target/release/fclip "${pkgdir}/usr/bin/fclip"
+    install -Dm644 assets/fclip.desktop "${pkgdir}/usr/share/applications/fclip.desktop"
+    install -Dm644 assets/icon.png "${pkgdir}/usr/share/icons/hicolor/512x512/apps/fclip.png"
+    install -Dm644 assets/fclip.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/fclip.svg"
+    install -Dm644 assets/fclip-symbolic.svg "${pkgdir}/usr/share/icons/hicolor/symbolic/apps/fclip-symbolic.svg"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

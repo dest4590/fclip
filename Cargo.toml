@@ -1,0 +1,64 @@
+[package]
+name = "fclip"
+version = "1.0.0"
+edition = "2021"
+authors = ["dest4590 <dest4590@gmail.com>"]
+description = "Modern and lightweight game clipper for Linux"
+license = "GPL-3.0-only"
+repository = "https://github.com/dest4590/fclip"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+global-hotkey = { version = "0.10.0", features = ["serde"] }
+eframe = { version = "0.37.0", features = ["glow"] }
+anyhow = "1.0.105"
+libc = "0.2.191"
+directories = "6.0.0"
+rfd = "0.18.0"
+libloading = "0.9.1"
+raw-window-handle = "0.6.2"
+rodio = { version = "0.23.0", features = ["playback"] }
+cpal = "0.18.2"
+image = "0.25.10"
+ab_glyph = "0.2.32"
+chrono = "0.4.45"
+open = "5.4.5"
+ureq = "3.5.2"
+ring = "0.17.14"
+trash = "5.4.0"
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+egui_extras = { version = "0.37.0", features = ["all_loaders"] }
+nnnoiseless = { version = "0.5.2", default-features = false }
+owo-colors = "4.4.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "6.5.0"
+signal-hook = "0.4.6"
+wayland-client = "0.31.15"
+wayland-backend = "0.3.17"
+wayland-scanner = "0.31.11"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
+
+[package.metadata.deb]
+maintainer = "dest4590 <dest4590@gmail.com>"
+copyright = "2026, dest4590"
+license-file = ["LICENSE", "0"]
+depends = "$auto, gtk3, libwayland-client0, libappindicator3-1"
+assets = [
+    ["target/release/fclip", "usr/bin/fclip", "755"],
+    ["assets/fclip.desktop", "usr/share/applications/fclip.desktop", "644"],
+    ["assets/icon.png", "usr/share/pixmaps/fclip.png", "644"],
+    ["assets/shutter.ogg", "usr/share/sounds/fclip/shutter.ogg", "644"],
+]
+[package.metadata.appimage]
+assets = ["assets/icon.png", "assets/shutter.ogg", "assets/fclip.desktop"]
+icon = "assets/icon.png"
+
+# [lints.rust]
+# dead_code = "deny"
+# unused_imports = "deny"
+# unused_variables = "deny"

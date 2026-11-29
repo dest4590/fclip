@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>dest4590@gmail.com</email>
+		<name>dest4590</name>
+	</maintainer>
+	<upstream>
+		<remote-id type="github">dest4590/fclip</remote-id>
+		<bugs-to>https://github.com/dest4590/fclip/issues</bugs-to>
+	</upstream>
+</pkgmetadata>

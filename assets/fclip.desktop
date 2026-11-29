@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=fclip
+GenericName=Replay Recorder
+Comment=Save the last moments of your game and trim clips
+Exec=fclip --gui
+Icon=fclip
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Recorder;
+Keywords=replay;record;screen;clip;gaming;gpu;wayland;
+StartupWMClass=fclip
+StartupNotify=true
