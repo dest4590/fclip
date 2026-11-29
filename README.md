@@ -2,6 +2,9 @@
 
 A replay recorder and clip editor for games on Linux, written in Rust.
 
+fclip is better fork of [Lapse](https://github.com/canersin/Lapse)
+and it's remaked just for me and my friends
+
 fclip keeps the last minutes of your screen in a buffer. Press a key, and that
 buffer is saved as a clip, sorted into a folder for the game you were playing.
 You can then trim it, or export it for Discord or as a vertical video,
@@ -11,10 +14,11 @@ Recording is done by [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-r
 which encodes on the graphics card, so the cost in frame rate is very small.
 fclip works on Wayland.
 
+
 ![The fclip home screen](docs/screenshots/01-home.png)
 
 - [Features](#features)
-- [Screenshots](#screenshots)
+<!-- - [Screenshots](#screenshots) -->
 - [Installation](#installation)
 - [First start](#first-start)
 - [Keyboard shortcuts](#keyboard-shortcuts)
@@ -48,6 +52,7 @@ fclip works on Wayland.
 - **Self-healing recorder**: if gpu-screen-recorder crashes (driver reset, monitor unplugged), fclip starts it again.
 - **Command line** for everything the shortcuts do, for scripts and window manager bindings.
 - **Problem reports** from the window or `fclip report`: a report file with your system details and recent logs, and a prefilled GitHub issue.
+<!--
 
 ## Screenshots
 
@@ -64,11 +69,11 @@ The settings tabs.
 ![Going through the settings](docs/screenshots/settings-demo.gif)
 
 |                                                             |                                                                   |
-| ----------------------------------------------------------- | ----------------------------------------------------------------- |
+| ----------------------------------------------------------- | ----------------------------------------------------------------- | --- |
 | ![Clip library](docs/screenshots/02-library.png)            | ![Share menu](docs/screenshots/03-share-menu.png)                 |
 | ![Clip editor](docs/screenshots/04-editor.png)              | ![Recording settings](docs/screenshots/05-settings-recording.png) |
 | ![Game settings](docs/screenshots/06-settings-games.png)    | ![Audio settings](docs/screenshots/07-settings-audio.png)         |
-| ![About and problem reports](docs/screenshots/08-about.png) |                                                                   |
+| ![About and problem reports](docs/screenshots/08-about.png) |                                                                   | --> |
 
 ## Installation
 
@@ -80,24 +85,6 @@ you; with the plain binary you install them yourself.
 | `gpu-screen-recorder`                                          | Recording                     | Yes         |
 | `ffmpeg` (with `ffprobe`)                                      | Trimming, exports, thumbnails | Yes         |
 | `xdg-desktop-portal` (with your desktop's backend) or `zenity` | File dialogs                  | Recommended |
-
-### Arch Linux and derivatives (AUR)
-
-Two packages are available. Use an AUR helper such as `yay` or `paru`.
-
-Compiled on your machine from the latest source:
-
-```bash
-yay -S fclip-git
-```
-
-Ready-made binary, no compiling:
-
-```bash
-yay -S fclip-bin
-```
-
-Updates come with your normal system update (`yay -Syu`).
 
 ### Debian, Ubuntu, Linux Mint, Pop!\_OS (.deb)
 
