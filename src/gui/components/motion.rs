@@ -102,19 +102,6 @@ pub fn m3_switch_labeled(
     .inner
 }
 
-/// A label centered inside a row of the given height, so it lines up with taller widgets next to it.
-pub fn centered_label(ui: &mut egui::Ui, text: egui::RichText, height: f32) -> Response {
-    ui.allocate_ui_with_layout(
-        Vec2::new(0.0, height),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_min_height(height);
-            ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend))
-        },
-    )
-    .inner
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToastKind {
     Info,

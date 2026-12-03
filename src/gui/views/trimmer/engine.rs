@@ -19,7 +19,6 @@ use super::overlays::OverlayKind;
 use super::timeline::Filmstrip;
 
 /// Playback frame rate of the trimmer preview; exports keep the clip's own rate.
-const PREVIEW_FPS: f64 = 30.0;
 
 /// Video decoding backends in order of preference.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -394,21 +393,9 @@ impl PlayerState {
             60.0
         };
 
-        // 720p keeps the preview sharp while cutting texture upload and decode bandwidth by >2x.
-        let max_w = 1280.0f32;
-        let max_h = 720.0f32;
-        let aspect = orig_width as f32 / orig_height.max(1) as f32;
-        let (preview_width, preview_height) = if aspect >= (max_w / max_h) {
-            let w = (orig_width as f32).min(max_w) as usize;
-            let w = (w / 2) * 2;
-            let h = ((w as f32 / aspect).round() as usize / 2) * 2;
-            (w.max(2), h.max(2))
-        } else {
-            let h = (orig_height as f32).min(max_h) as usize;
-            let h = (h / 2) * 2;
-            let w = ((h as f32 * aspect).round() as usize / 2) * 2;
-            (w.max(2), h.max(2))
-        };
+        // Use original video resolution for preview.
+        let preview_width = ((orig_width as usize / 2) * 2).max(2);
+        let preview_height = ((orig_height as usize / 2) * 2).max(2);
 
         let duration = Duration::from_secs_f64(duration_secs.max(0.1));
 
@@ -959,7 +946,7 @@ impl PlayerState {
         let seek_secs = self.current_time.as_secs_f64();
         let target_w = self.preview_width;
         let target_h = self.preview_height;
-        let fps = self.fps.min(PREVIEW_FPS);
+        let fps = self.fps;
         let path_str = self.video_path.to_string_lossy().to_string();
         let ss = format!("{:.3}", seek_secs);
         let rate = format!("{:.6}", fps);
@@ -971,7 +958,7 @@ impl PlayerState {
                     .map(String::from)
                     .to_vec(),
                 format!(
-                    "fps={rate},scale_vaapi=w={target_w}:h={target_h}:format=rgba:mode=hq,hwdownload,format=rgba"
+                    "fps={rate},scale_vaapi=w={target_w}:h={target_h}:format=rgba:mode=fast,hwdownload,format=rgba"
                 ),
             ),
             DecodeBackend::Cuda => (

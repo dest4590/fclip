@@ -25,7 +25,7 @@ use crate::export::{CropAspect, CropHandle, CropRect};
 use crate::gui::components::button::{m3_field_style, m3_small_button};
 use crate::gui::components::dropdown::m3_dropdown;
 use crate::gui::components::icon::{draw_vector_icon, IconKind};
-use crate::gui::components::motion::{centered_label, ease_out, hover_t, lerp_color, FAST};
+use crate::gui::components::motion::{ease_out, hover_t, lerp_color, FAST};
 use crate::gui::theme::{M3Shapes, MonetTheme};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,146 +134,132 @@ pub fn render_player(
     });
     ui.add_space(6.0);
 
-    // Reserve space at the bottom for the resizable timeline + transport + marker bar + clip bar.
-    let bottom_reserve = (state.timeline_height + 152.0).min(ui.available_height() * 0.58);
-    let center_h = (ui.available_height() - bottom_reserve).max(180.0);
-    let avail_w = ui.available_width();
-    let inspector_w = 0.0;
-    let preview_w = avail_w.max(240.0);
+    // BOTTOM: Transport + resizable timeline + marker bar + clip action bar.
+    // Using Panel::bottom().show guarantees the bottom controls never overflow out-of-bounds.
+    egui::Panel::bottom("trimmer_bottom_panel")
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+        .show(ui, |ui| {
+            if let Some(s) = transport(ui, theme, state) {
+                seek = Some(s);
+            }
 
-    // CENTER: Video Preview + Collapsible Inspector
-    ui.allocate_ui(Vec2::new(ui.available_width(), center_h), |ui| {
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui(Vec2::new(preview_w, center_h), |ui| {
-                video(ui, theme, state, Vec2::new(preview_w, center_h));
-            });
-            if inspector_w > 0.0 {
-                ui.add_space(12.0);
-                ui.allocate_ui(Vec2::new(inspector_w, center_h), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_inspector_scroll")
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            if let Some(s) = selection(ui, theme, state) {
-                                seek = Some(s);
-                            }
-                            ui.add_space(8.0);
-                            card(ui, theme, |ui| {
-                                open_other = export_panel::render_export_panel(ui, theme, state);
-                            });
-                        });
+            // Resizable timeline divider handle
+            let resize_rect = ui.allocate_space(Vec2::new(ui.available_width(), 6.0)).1;
+            let resize_resp = ui.interact(
+                resize_rect,
+                ui.scope_id().with("timeline_resize_handle"),
+                Sense::drag(),
+            );
+            if resize_resp.hovered() || resize_resp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if resize_resp.dragged() {
+                state.timeline_height =
+                    (state.timeline_height - resize_resp.drag_delta().y).clamp(64.0, 220.0);
+            }
+
+            if let Some(s) = timeline::render_timeline(ui, theme, state) {
+                seek = Some(s);
+            }
+            if state.timeline_zoom > 1.0 {
+                let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Pan")
+                            .size(11.0)
+                            .color(theme.on_surface_variant),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut state.timeline_scroll, 0.0..=max_scroll)
+                            .show_value(false),
+                    );
                 });
             }
-        });
-    });
-
-    ui.add_space(6.0);
-    if let Some(s) = transport(ui, theme, state) {
-        seek = Some(s);
-    }
-
-    // Resizable timeline divider handle
-    let resize_rect = ui.allocate_space(Vec2::new(ui.available_width(), 6.0)).1;
-    let resize_resp = ui.interact(
-        resize_rect,
-        ui.scope_id().with("timeline_resize_handle"),
-        Sense::drag(),
-    );
-    if resize_resp.hovered() || resize_resp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-    }
-    if resize_resp.dragged() {
-        state.timeline_height =
-            (state.timeline_height - resize_resp.drag_delta().y).clamp(64.0, 220.0);
-    }
-
-    // BOTTOM: Zoomable, scrollable timeline + marker bar
-    if let Some(s) = timeline::render_timeline(ui, theme, state) {
-        seek = Some(s);
-    }
-    if state.timeline_zoom > 1.0 {
-        let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Pan")
-                    .size(11.0)
-                    .color(theme.on_surface_variant),
-            );
-            ui.add(
-                egui::Slider::new(&mut state.timeline_scroll, 0.0..=max_scroll).show_value(false),
-            );
-        });
-    }
-    if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
-        seek = Some(s);
-    }
-
-    // Bottom centered clip action bar (Medal-style)
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let total_w = ui.available_width();
-        let bar_w = 480.0_f32.min(total_w);
-        ui.add_space(((total_w - bar_w) * 0.5).max(0.0));
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if m3_small_button(ui, theme, "Set In (I)").clicked() {
-            let pos = state.live_time();
-            if pos < state.trim_end {
-                state.trim_start = pos;
+            if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
+                seek = Some(s);
             }
-        }
-        if m3_small_button(ui, theme, "Set Out (O)").clicked() {
-            let pos = state.live_time();
-            if pos > state.trim_start {
-                state.trim_end = pos;
-            }
-        }
-        if m3_small_button(ui, theme, "Last 15s").clicked() {
-            let end = state.duration;
-            state.trim_end = end;
-            state.trim_start = end.saturating_sub(Duration::from_secs(15));
-        }
-        if m3_small_button(ui, theme, "Last 30s").clicked() {
-            let end = state.duration;
-            state.trim_end = end;
-            state.trim_start = end.saturating_sub(Duration::from_secs(30));
-        }
-        if m3_small_button(ui, theme, "Reset").clicked() {
-            state.trim_start = Duration::ZERO;
-            state.trim_end = state.duration;
-        }
-        let sel_secs = state
-            .trim_end
-            .saturating_sub(state.trim_start)
-            .as_secs_f32();
-        ui.label(
-            RichText::new(format!("{sel_secs:.1}s"))
-                .size(12.0)
-                .color(theme.on_surface_variant),
-        );
-        let save_btn = egui::Button::new(
-            RichText::new("Save Clip")
-                .size(12.5)
-                .strong()
-                .color(theme.on_primary),
-        )
-        .fill(theme.primary)
-        .corner_radius(6.0)
-        .min_size(Vec2::new(88.0, 26.0));
-        if ui.add(save_btn).clicked() {
-            state.inspector_open = true;
-        }
-    });
-    if state.inspector_open {
-        let mut open = true;
-        egui::Window::new("Save Clip")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(360.0)
-            .show(ui.ctx(), |ui| {
-                export_panel::render_export_panel(ui, theme, state);
+
+            // Bottom centered clip action bar (Medal-style)
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let total_w = ui.available_width();
+                let bar_w = 480.0_f32.min(total_w);
+                ui.add_space(((total_w - bar_w) * 0.5).max(0.0));
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if m3_small_button(ui, theme, "Set In (I)").clicked() {
+                    let pos = state.live_time();
+                    if pos < state.trim_end {
+                        state.trim_start = pos;
+                    }
+                }
+                if m3_small_button(ui, theme, "Set Out (O)").clicked() {
+                    let pos = state.live_time();
+                    if pos > state.trim_start {
+                        state.trim_end = pos;
+                    }
+                }
+                if m3_small_button(ui, theme, "Last 15s").clicked() {
+                    let end = state.duration;
+                    state.trim_end = end;
+                    state.trim_start = end.saturating_sub(Duration::from_secs(15));
+                }
+                if m3_small_button(ui, theme, "Last 30s").clicked() {
+                    let end = state.duration;
+                    state.trim_end = end;
+                    state.trim_start = end.saturating_sub(Duration::from_secs(30));
+                }
+                if m3_small_button(ui, theme, "Reset").clicked() {
+                    state.trim_start = Duration::ZERO;
+                    state.trim_end = state.duration;
+                }
+                let sel_secs = state
+                    .trim_end
+                    .saturating_sub(state.trim_start)
+                    .as_secs_f32();
+                ui.label(
+                    RichText::new(format!("{sel_secs:.1}s"))
+                        .size(12.0)
+                        .color(theme.on_surface_variant),
+                );
+                let save_btn = egui::Button::new(
+                    RichText::new("Save Clip")
+                        .size(12.5)
+                        .strong()
+                        .color(theme.on_primary),
+                )
+                .fill(theme.primary)
+                .corner_radius(6.0)
+                .min_size(Vec2::new(88.0, 26.0));
+                if ui.add(save_btn).clicked() {
+                    state.inspector_open = true;
+                }
             });
-        if !open {
+        });
+
+    // CENTER: Video Preview fills remaining space above the bottom panel.
+    let center_h = ui.available_height().max(120.0);
+    let preview_w = ui.available_width().max(240.0);
+    ui.allocate_ui(Vec2::new(preview_w, center_h), |ui| {
+        video(ui, theme, state, Vec2::new(preview_w, center_h));
+    });
+
+    if state.inspector_open {
+        let modal =
+            egui::Modal::new(ui.make_persistent_id("save_clip_modal")).show(ui.ctx(), |ui| {
+                ui.set_width(380.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Save Clip");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if m3_small_button(ui, theme, "Close").clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                ui.separator();
+                ui.add_space(4.0);
+                open_other = export_panel::render_export_panel(ui, theme, state);
+            });
+        if modal.should_close() || open_other.is_some() {
             state.inspector_open = false;
         }
     }
@@ -402,18 +388,6 @@ pub(super) fn handle_keys(ui: &egui::Ui, state: &mut PlayerState, seek: &mut Opt
             }
         }
     }
-}
-
-fn card(ui: &mut egui::Ui, theme: &MonetTheme, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE
-        .fill(theme.surface_container)
-        .stroke(Stroke::new(1.0_f32, theme.outline_variant))
-        .corner_radius(M3Shapes::LARGE)
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        });
 }
 
 fn pill(ui: &mut egui::Ui, theme: &MonetTheme, text: &str) {
@@ -981,74 +955,4 @@ pub fn time_field_secs(ui: &mut egui::Ui, secs: &mut f64, min: f64, max: f64) ->
         *secs = val as f64;
     }
     changed
-}
-
-fn time_field(ui: &mut egui::Ui, value: &mut Duration, min: f32, max: f32) -> bool {
-    let mut secs = value.as_secs_f64();
-    let changed = time_field_secs(ui, &mut secs, min as f64, max as f64);
-    if changed {
-        *value = Duration::from_secs_f64(secs);
-    }
-    changed
-}
-
-/// One wrapped row: selection length, start/end fields, quick picks and loop.
-fn selection(ui: &mut egui::Ui, theme: &MonetTheme, state: &mut PlayerState) -> Option<Duration> {
-    let mut seek = None;
-    let len = state.trim_end.saturating_sub(state.trim_start);
-    let dur = state.duration.as_secs_f32();
-
-    egui::Frame::NONE
-        .fill(theme.surface_container_low)
-        .corner_radius(M3Shapes::MEDIUM)
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                // Every item on this row is ROW tall so icons, labels, fields and buttons line up.
-                const ROW: f32 = 26.0;
-                m3_field_style(ui, theme);
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                ui.spacing_mut().interact_size.y = ROW;
-                let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, ROW), Sense::hover());
-                draw_vector_icon(ui.painter(), r.center(), 17.0, IconKind::Scissors, theme.primary);
-                centered_label(ui, RichText::new("Selection").size(13.5).strong().color(theme.on_surface), ROW)
-                    .on_hover_text("Tip: drag the purple handles on the timeline. Keys: Space play, , . frame step, I / O set start and end.");
-                centered_label(ui, RichText::new(format!("{:.1} s", len.as_secs_f32())).size(13.5).strong().color(theme.primary), ROW);
-                ui.add_space(10.0);
-
-                centered_label(ui, RichText::new("Start").size(12.5).color(theme.on_surface_variant), ROW);
-                let max_in = (state.trim_end.as_secs_f32() - 0.1).max(0.0);
-                if time_field(ui, &mut state.trim_start, 0.0, max_in) {
-                    seek = Some(state.trim_start);
-                }
-                if m3_small_button(ui, theme, "I").on_hover_text("Set here (I)").clicked() {
-                    state.trim_start = state.current_time.min(state.trim_end.saturating_sub(Duration::from_millis(100)));
-                }
-                ui.add_space(6.0);
-                centered_label(ui, RichText::new("End").size(12.5).color(theme.on_surface_variant), ROW);
-                let min_out = (state.trim_start.as_secs_f32() + 0.1).min(dur);
-                if time_field(ui, &mut state.trim_end, min_out, dur) {
-                    seek = Some(state.trim_end);
-                }
-                if m3_small_button(ui, theme, "O").on_hover_text("Set here (O)").clicked() {
-                    state.trim_end = state.current_time.max(state.trim_start + Duration::from_millis(100)).min(state.duration);
-                }
-                ui.add_space(10.0);
-
-                // Quick picks: keep the last N seconds, the usual moment in a replay.
-                for secs in [10u64, 15, 30] {
-                    if m3_small_button(ui, theme, &format!("{} {} s", "Last", secs)).clicked() {
-                        state.trim_end = state.duration;
-                        state.trim_start = state.duration.saturating_sub(Duration::from_secs(secs));
-                        seek = Some(state.trim_start);
-                    }
-                }
-                if m3_small_button(ui, theme, "Reset").clicked() {
-                    state.trim_start = Duration::ZERO;
-                    state.trim_end = state.duration;
-                }
-            });
-        });
-    seek
 }

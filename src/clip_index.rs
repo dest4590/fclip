@@ -13,10 +13,37 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov"];
 
+/// Distinguishes short instant clips from full gameplay session recordings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum MediaKind {
+    Clip,
+    Recording,
+}
+
+impl MediaKind {
+    pub fn from_path_and_duration(path: &Path, duration_secs: f64) -> Self {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.starts_with("session_")
+            || fname.starts_with("recording_")
+            || fname.contains("_session_")
+            || duration_secs > 300.0
+        {
+            Self::Recording
+        } else {
+            Self::Clip
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClipMetadata {
     pub path: PathBuf,
     pub name: String,
+    pub kind: MediaKind,
     pub size_mb: f64,
     pub thumb_path: PathBuf,
     pub game_tag: String,
@@ -431,6 +458,7 @@ fn build(
                 thumb_path: thumb_path_for(save_path, path),
                 path: path.clone(),
                 name,
+                kind: MediaKind::from_path_and_duration(path, duration_secs),
                 size_mb: *size as f64 / (1024.0 * 1024.0),
                 game_tag,
                 created_str: datetime.format("%d %b, %H:%M").to_string(),

@@ -35,7 +35,7 @@ owo-colors = "4.4.2"
 rusqlite = { version = "0.34.0", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = "6.5.0"
+zbus = "6.6.0"
 signal-hook = "0.4.6"
 wayland-client = "0.31.15"
 wayland-backend = "0.3.17"

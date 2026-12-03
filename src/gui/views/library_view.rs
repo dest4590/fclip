@@ -15,7 +15,15 @@ use crate::gui::components::thumb::clip_thumbnail;
 use crate::gui::theme::{M3Shapes, M3Typography, MonetTheme};
 use crate::gui::views::player_view::PlayerState;
 
-pub use crate::clip_index::ClipMetadata;
+pub use crate::clip_index::{ClipMetadata, MediaKind};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum MediaKindFilter {
+    #[default]
+    All,
+    Clips,
+    Recordings,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_library(
@@ -226,9 +234,32 @@ fn render_library_with_mode(
     let sort_id = egui::Id::NULL.with("fclip_library_sort");
     let mut sort: SortBy = ui.data(|d| d.get_temp(sort_id)).unwrap_or_default();
 
+    let kind_id = egui::Id::NULL.with("fclip_library_kind_filter");
+    let mut kind_filter: MediaKindFilter = ui.data(|d| d.get_temp(kind_id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut kind_filter, MediaKindFilter::All, "All");
+        ui.selectable_value(&mut kind_filter, MediaKindFilter::Clips, "Clips");
+        ui.selectable_value(&mut kind_filter, MediaKindFilter::Recordings, "Recordings");
+    });
+    ui.data_mut(|d| d.insert_temp(kind_id, kind_filter));
+    ui.add_space(6.0);
+
     let mut filtered_clips: Vec<&ClipMetadata> = clips
         .iter()
         .filter(|c| {
+            match kind_filter {
+                MediaKindFilter::All => {}
+                MediaKindFilter::Clips => {
+                    if c.kind != MediaKind::Clip {
+                        return false;
+                    }
+                }
+                MediaKindFilter::Recordings => {
+                    if c.kind != MediaKind::Recording {
+                        return false;
+                    }
+                }
+            }
             if favorites_only && !crate::favorites::is_favorite(save_path, &c.path) {
                 return false;
             }

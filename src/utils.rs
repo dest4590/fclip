@@ -177,39 +177,56 @@ pub fn send_clip_notification(summary: &str, body: &str, clip: std::path::PathBu
                         };
                         if let Some((nid, action)) = result {
                             if nid == id {
+                                let is_action = action.is_some();
                                 let _ = tx.send(action);
-                                return;
+                                if is_action {
+                                    return;
+                                }
                             }
                         }
                     }
                 });
             });
             // Some desktops keep notifications with buttons around; don't wait forever.
-            match rx.recv_timeout(std::time::Duration::from_secs(120)) {
-                Ok(Some(action)) if action == "keep15" => {
-                    crate::recorder::trim_to_last(&clip, 15);
-                }
-                Ok(Some(action)) if action == "keep30" => {
-                    crate::recorder::trim_to_last(&clip, 30);
-                }
-                Ok(Some(action)) if action == "open" => {
-                    let _ = open::that(&clip);
-                }
-                Ok(Some(action)) if action == "trim" => request_trim(&clip),
-                Ok(Some(action)) if action == "delete" => {
-                    if trash::delete(&clip).is_ok() || std::fs::remove_file(&clip).is_ok() {
-                        if let Some(save_path) = clip.parent() {
-                            let thumb = crate::clip_index::thumb_path_for(save_path, &clip);
-                            let _ = std::fs::remove_file(&thumb);
-                            crate::favorites::forget(save_path, &clip);
-                        }
-                        crate::clip_index::index().refresh();
-                    }
-                }
-                Ok(_) => {}
+            // Also some notification daemons emit NotificationClosed slightly before ActionInvoked,
+            // so if we get None (closed), wait briefly for a trailing ActionInvoked.
+            let action = match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+                Ok(Some(a)) => Some(a),
+                Ok(None) => rx
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .ok()
+                    .flatten(),
                 Err(_) => {
                     // Closing it ends the listener above.
                     let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,)).await;
+                    None
+                }
+            };
+            if let Some(action) = action {
+                match action.as_str() {
+                    "keep15" => {
+                        crate::recorder::trim_to_last(&clip, 15);
+                    }
+                    "keep30" => {
+                        crate::recorder::trim_to_last(&clip, 30);
+                    }
+                    "open" => {
+                        if let Err(e) = open::that(&clip) {
+                            eprintln!("fclip: failed to open {}: {e}", clip.display());
+                        }
+                    }
+                    "trim" => request_trim(&clip),
+                    "delete" => {
+                        if trash::delete(&clip).is_ok() || std::fs::remove_file(&clip).is_ok() {
+                            if let Some(save_path) = clip.parent() {
+                                let thumb = crate::clip_index::thumb_path_for(save_path, &clip);
+                                let _ = std::fs::remove_file(&thumb);
+                                crate::favorites::forget(save_path, &clip);
+                            }
+                            crate::clip_index::index().refresh();
+                        }
+                    }
+                    _ => {}
                 }
             }
         });

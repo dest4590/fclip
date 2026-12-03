@@ -200,6 +200,8 @@ fn audio_row(
         ui.spacing_mut().item_spacing.y = 8.0;
 
         if tracks > 1 {
+            ui.checkbox(&mut audio.merge_audio_tracks, "Merge all audio tracks into one")
+                .on_hover_text("Mix all enabled audio tracks into a single stereo track (recommended for Telegram / Discord / web)");
             if audio.tracks.is_empty() {
                 audio.init_tracks(track_names);
             }

@@ -114,6 +114,8 @@ pub struct AudioMix {
     pub normalize: bool,
     /// Per-track mix settings when multiple audio tracks are present.
     pub tracks: Vec<TrackSetting>,
+    /// Merge all enabled audio tracks into a single stereo track on export.
+    pub merge_audio_tracks: bool,
 }
 
 impl Default for AudioMix {
@@ -124,6 +126,7 @@ impl Default for AudioMix {
             mic_volume: 1.0,
             normalize: false,
             tracks: Vec::new(),
+            merge_audio_tracks: true,
         }
     }
 }
@@ -136,6 +139,7 @@ impl AudioMix {
             mic_volume: 1.0,
             normalize: false,
             tracks: Vec::new(),
+            merge_audio_tracks: true,
         }
     }
 
@@ -1549,7 +1553,7 @@ pub fn build_args_with_overlays(
             &overlay_input_map,
         )
     } else {
-        plan_audio(&req.audio, audio_tracks, single_track)
+        plan_audio(&req.audio, audio_tracks, single_track || req.audio.merge_audio_tracks)
     };
 
     if req.preset == ExportPreset::Gif {

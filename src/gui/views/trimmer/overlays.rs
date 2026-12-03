@@ -384,6 +384,7 @@ impl VideoOverlayDecoder {
 
         let mut child = crate::utils::ffmpeg_cmd()
             .args(["-nostdin", "-loglevel", "error"])
+            .args(["-hwaccel", "auto"])
             .args(["-stream_loop", "-1"])
             .args(["-ss", &format!("{:.3}", start_offset)])
             .args(["-i", &path.to_string_lossy()])
@@ -391,7 +392,7 @@ impl VideoOverlayDecoder {
             .args([
                 "-vf",
                 &format!(
-                    "format=rgba,scale={}:{}:flags=bilinear,fps=30",
+                    "fps=60,scale={}:{}:flags=fast_bilinear,format=rgba",
                     target_w, target_h
                 ),
             ])
@@ -414,7 +415,7 @@ impl VideoOverlayDecoder {
                 let frame_size = target_w * target_h * 4;
                 let mut reader = std::io::BufReader::with_capacity(frame_size * 2, stdout);
                 let mut buffer = vec![0u8; frame_size];
-                let frame_dur = std::time::Duration::from_millis(33);
+                let frame_dur = std::time::Duration::from_millis(16);
 
                 let mut first_frame = true;
                 while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
