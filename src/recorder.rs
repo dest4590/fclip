@@ -1,5 +1,13 @@
+use crate::capture_state::{
+    CaptureLifecycle, ClipRequest, ClipRequestStatus, ReplayLifecycle, SessionLifecycle,
+};
 use crate::config::{Config, GameProfile};
+use crate::gsr_ipc::{CaptureBackend, GsrCapabilities, LiveGsrBackend};
 use crate::ipc::StatusResponse;
+use crate::session::{
+    generate_session_id, register_active_file, unregister_active_file, GameSession,
+    SessionCaptureConfig, SessionMarker, SessionStore,
+};
 use anyhow::Context;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -29,10 +37,11 @@ mod linux {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
 
-    /// State written by the stdout/stderr reader threads of the running recorder.
+    /// State written by the stdout/stderr reader threads of the running recorder and clip worker.
     #[derive(Default)]
     struct Shared {
         /// Most recent error-looking line from gpu-screen-recorder's stderr.
@@ -40,31 +49,56 @@ mod linux {
         encode_card: Mutex<String>,
         last_saved: Mutex<Option<String>>,
         save_counter: AtomicU64,
-        /// Game detected when the save hotkey was pressed; the replay is moved into its folder.
+        /// Legacy fallback only (when GSR < 5.10.2 without -ipc).
         pending_game: Mutex<Option<String>>,
-        /// Exact length asked for by `save_last`; gsr only saves 10/30/60/300 s, so the
-        /// saved file is cut down to this.
         pending_trim: Mutex<Option<u32>>,
-        /// Moments marked with the marker hotkey (last two hours).
+        pending_label: Mutex<Option<String>>,
+        /// Moments marked with the marker hotkey (for replay clips).
         markers: Mutex<Vec<(SystemTime, crate::markers::MarkKind)>>,
         /// Shifts the audio of saved clips by this many ms (positive = later).
         audio_offset_ms: std::sync::atomic::AtomicI32,
-        /// Name suffix for the next saved clip ("dust2_3K"); set by auto clips.
-        pending_label: Mutex<Option<String>>,
         /// Show a desktop notification for each saved clip.
         notify: AtomicBool,
+        /// Play the save sound when a clip is confirmed saved.
+        sound_enabled: AtomicBool,
+        sound_path: Mutex<String>,
         /// Track names for the saved clip (e.g. ["game", "chat", "mic"]).
         track_names: Mutex<Vec<String>>,
+        /// Number of clip requests currently queued or saving.
+        pending_clip_requests: AtomicU64,
+        /// Most recent clip request error.
+        last_clip_error: Mutex<Option<String>>,
+        /// Active session ID + monotonic start for associating saved clips & markers.
+        active_session_id: Mutex<Option<String>>,
+        active_session_markers: Mutex<Vec<SessionMarker>>,
+    }
+
+    struct ClipJob {
+        request: ClipRequest,
+        backend: Arc<dyn CaptureBackend>,
+        base_save_path: PathBuf,
+        restart_replay: bool,
+        use_exact_seconds: bool,
     }
 
     pub struct Recorder {
         config: Config,
         process: Option<Child>,
-        /// What is currently running.
+        /// Legacy process mode (used only when GSR lacks -ro/-ipc).
         mode: RecordingMode,
         /// What the user asked for. The watchdog brings `mode` back to this after a crash.
         desired: RecordingMode,
         installed: bool,
+        gsr_caps: GsrCapabilities,
+        capture_state: CaptureLifecycle,
+        replay_state: ReplayLifecycle,
+        session_state: SessionLifecycle,
+        backend: Option<Arc<dyn CaptureBackend>>,
+        clip_tx: Sender<ClipJob>,
+        next_clip_id: u64,
+        active_session: Option<GameSession>,
+        session_monotonic_start: Option<Instant>,
+        manual_stop_game: Option<String>,
         shared: Arc<Shared>,
         started_at: Instant,
         restarts: u32,
@@ -441,7 +475,152 @@ mod linux {
         crate::clip_index::generate_thumbnail(video, &out);
     }
 
-    /// Called from the stdout reader thread when gpu-screen-recorder reports a saved replay.
+    fn gsr_socket_path() -> PathBuf {
+        crate::ipc::socket_path().with_extension("gsr.sock")
+    }
+
+    fn sessions_staging_dir(base_save_path: &Path) -> PathBuf {
+        crate::clip_index::thumb_dir(base_save_path).join("active_sessions")
+    }
+
+    /// Serialized clip worker: executes `save-replay` IPC calls one at a time so each
+    /// response correlates deterministically to its `ClipRequest`.
+    fn spawn_clip_worker(shared: Arc<Shared>) -> Sender<ClipJob> {
+        let (tx, rx) = mpsc::channel::<ClipJob>();
+        std::thread::Builder::new()
+            .name("fclip-clip-worker".into())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    job.request.status = ClipRequestStatus::Saving;
+                    let secs = if job.use_exact_seconds && job.request.requested_duration > 0 {
+                        Some(job.request.requested_duration)
+                    } else {
+                        None
+                    };
+                    let res = job.backend.save_replay(secs, Some(job.restart_replay));
+                    match res {
+                        Ok(raw_path) => {
+                            job.request.status = ClipRequestStatus::Processing;
+                            finalize_clip_request(&shared, &mut job, raw_path);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            job.request.status = ClipRequestStatus::Failed;
+                            job.request.error = Some(msg.clone());
+                            if let Ok(mut err) = shared.last_clip_error.lock() {
+                                *err = Some(msg.clone());
+                            }
+                            if shared.notify.load(Ordering::Relaxed) {
+                                notify_async("fclip - Clip Failed", &msg);
+                            }
+                        }
+                    }
+                    shared.pending_clip_requests.fetch_sub(1, Ordering::SeqCst);
+                }
+            })
+            .ok();
+        tx
+    }
+
+    fn finalize_clip_request(shared: &Shared, job: &mut ClipJob, raw_path: PathBuf) {
+        let saved_at = job.request.requested_at;
+        let base_save_path = &job.base_save_path;
+        if job.use_exact_seconds && job.request.requested_duration > 0 {
+            trim_to_last(&raw_path, job.request.requested_duration);
+        }
+        let offset = shared.audio_offset_ms.load(Ordering::Relaxed);
+        if offset != 0 {
+            shift_audio(&raw_path, offset);
+        }
+        let saved = match job
+            .request
+            .label
+            .as_deref()
+            .map(|l| labelled_name(&raw_path, l))
+        {
+            Some(named) if std::fs::rename(&raw_path, &named).is_ok() => named,
+            _ => raw_path,
+        };
+        let filename = saved
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        let (final_path, shown) = match &job.request.game {
+            Some(game_name) => {
+                let target_dir = base_save_path.join(game_name);
+                let _ = std::fs::create_dir_all(&target_dir);
+                let rest = filename.strip_prefix("Replay_").unwrap_or(&filename);
+                let name = crate::clip_index::game_file_name(game_name, rest);
+                let target = crate::clip_index::free_path(target_dir.join(name));
+                if std::fs::rename(&saved, &target).is_ok() {
+                    let shown_name = target
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    (target, format!("{}/{}", game_name, shown_name))
+                } else {
+                    (saved, filename)
+                }
+            }
+            None => (saved, filename),
+        };
+
+        if let Ok(marks) = shared.markers.lock() {
+            let duration = crate::clip_index::probe_duration(&final_path);
+            let offsets = crate::markers::offsets_in_clip(&marks, saved_at, duration);
+            crate::markers::save(base_save_path, &final_path, &offsets);
+        }
+        if let Ok(tracks) = shared.track_names.lock() {
+            if !tracks.is_empty() {
+                crate::tracks::save(base_save_path, &final_path, &tracks);
+            }
+        }
+        generate_thumbnail(base_save_path, &final_path);
+
+        // Associate clip with the active session if one was running when requested.
+        if let Some(sid) = &job.request.session_id {
+            let mut store = SessionStore::load(base_save_path);
+            if let Some(sess) = store.get_mut(sid) {
+                if !sess.clip_paths.contains(&final_path) {
+                    sess.clip_paths.push(final_path.clone());
+                    store.save(base_save_path);
+                }
+            }
+        }
+
+        crate::clip_index::index().refresh();
+        if let Ok(mut err) = shared.last_clip_error.lock() {
+            *err = None;
+        }
+        if let Ok(mut last) = shared.last_saved.lock() {
+            *last = Some(final_path.to_string_lossy().to_string());
+        }
+        shared.save_counter.fetch_add(1, Ordering::SeqCst);
+        job.request.output_file = Some(final_path.clone());
+        job.request.status = ClipRequestStatus::Completed;
+
+        // Emit sound and notification ONLY after confirmed save & indexing.
+        if shared.sound_enabled.load(Ordering::Relaxed) {
+            let sp = shared
+                .sound_path
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            crate::sound::play_save_sound(&sp);
+        }
+        if shared.notify.load(Ordering::Relaxed) {
+            crate::utils::send_clip_notification(
+                "fclip - Replay Saved",
+                &format!("Saved to {}", shown),
+                final_path,
+            );
+        }
+    }
+
+    /// Called from the stdout reader thread when legacy signal-only gpu-screen-recorder reports a saved replay.
     fn handle_saved_replay(shared: &Shared, base_save_path: &Path, saved: PathBuf) {
         // The clip ends now; the steps below take a moment.
         let saved_at = SystemTime::now();
@@ -596,14 +775,27 @@ mod linux {
 
     impl Recorder {
         pub fn new(config: Config) -> Self {
-            let installed = detect_installed(&config);
+            let gsr_caps = crate::gsr_ipc::probe_capabilities(&config.recorder_path);
+            let installed = gsr_caps.installed || detect_installed(&config);
+            let shared = Arc::new(Shared::default());
+            let clip_tx = spawn_clip_worker(Arc::clone(&shared));
             Self {
                 config,
                 process: None,
                 mode: RecordingMode::None,
                 desired: RecordingMode::None,
                 installed,
-                shared: Arc::new(Shared::default()),
+                gsr_caps,
+                capture_state: CaptureLifecycle::Idle,
+                replay_state: ReplayLifecycle::Disabled,
+                session_state: SessionLifecycle::None,
+                backend: None,
+                clip_tx,
+                next_clip_id: 1,
+                active_session: None,
+                session_monotonic_start: None,
+                manual_stop_game: None,
+                shared,
                 started_at: Instant::now(),
                 restarts: 0,
                 consecutive_failures: 0,
@@ -630,10 +822,34 @@ mod linux {
             .with_flags()
         }
 
+        #[cfg(test)]
+        pub fn with_mock_backend(config: Config, backend: Arc<dyn CaptureBackend>) -> Self {
+            let mut rec = Self::new(config);
+            rec.installed = true;
+            rec.gsr_caps = GsrCapabilities {
+                installed: true,
+                version: "mock".into(),
+                supports_ipc: true,
+                supports_replay_recording: true,
+            };
+            rec.backend = Some(backend);
+            rec.capture_state = CaptureLifecycle::Running;
+            rec.replay_state = ReplayLifecycle::Ready;
+            rec.mode = RecordingMode::Replay;
+            rec.desired = RecordingMode::Replay;
+            rec
+        }
+
         fn with_flags(self) -> Self {
             self.shared
                 .notify
                 .store(self.config.save_notification, Ordering::Relaxed);
+            self.shared
+                .sound_enabled
+                .store(self.config.save_sound, Ordering::Relaxed);
+            if let Ok(mut sp) = self.shared.sound_path.lock() {
+                *sp = self.config.save_sound_path.clone();
+            }
             self.shared
                 .audio_offset_ms
                 .store(self.config.audio_offset_ms, Ordering::Relaxed);
@@ -663,6 +879,8 @@ mod linux {
                 c.cleanup_max_gb = d.cleanup_max_gb;
                 c.cleanup_old_enabled = d.cleanup_old_enabled;
                 c.cleanup_old_days = d.cleanup_old_days;
+                c.cleanup_sessions_max_gb = d.cleanup_sessions_max_gb;
+                c.cleanup_sessions_old_days = d.cleanup_sessions_old_days;
                 c.hotkey_backend = d.hotkey_backend;
                 c.share_allow_ssh_fallback = d.share_allow_ssh_fallback;
                 c.first_run_done = d.first_run_done;
@@ -702,6 +920,12 @@ mod linux {
             self.shared
                 .notify
                 .store(self.config.save_notification, Ordering::Relaxed);
+            self.shared
+                .sound_enabled
+                .store(self.config.save_sound, Ordering::Relaxed);
+            if let Ok(mut sp) = self.shared.sound_path.lock() {
+                *sp = self.config.save_sound_path.clone();
+            }
             self.shared
                 .audio_offset_ms
                 .store(self.config.audio_offset_ms, Ordering::Relaxed);
@@ -1136,7 +1360,7 @@ mod linux {
         }
 
         pub fn start_replay(&mut self) -> Result<()> {
-            if self.mode == RecordingMode::Replay && self.is_running() {
+            if self.capture_state == CaptureLifecycle::Running && self.is_running() {
                 return Ok(());
             }
             if self.process.is_some() {
@@ -1144,12 +1368,20 @@ mod linux {
             }
 
             self.desired = RecordingMode::Replay;
+            self.capture_state = CaptureLifecycle::Starting;
+            self.replay_state = ReplayLifecycle::WarmingUp;
             self.waiting_for_game = false;
             self.last_error = None;
             self.restart_after_save = None;
 
             let target_monitor = self.resolve_target_monitor();
             self.warnings = self.compute_warnings(&target_monitor);
+            if !self.gsr_caps.unified_supported() && self.gsr_caps.installed {
+                self.warnings.push(
+                    "GPU Screen Recorder does not support -ro/-ipc; simultaneous session recording and clipping is unavailable."
+                        .into(),
+                );
+            }
             self.capture_target = target_monitor.clone();
 
             let mut cmd = self.build_command(&target_monitor);
@@ -1181,20 +1413,135 @@ mod linux {
             cmd.arg("-restart-replay-on-save").arg(restart);
             cmd.arg("-o").arg(&self.config.save_path);
 
+            if self.gsr_caps.unified_supported() {
+                let staging = sessions_staging_dir(&self.config.save_path);
+                let _ = std::fs::create_dir_all(&staging);
+                let sock = gsr_socket_path();
+                let _ = std::fs::remove_file(&sock);
+                cmd.arg("-ro").arg(&staging);
+                cmd.arg("-ipc").arg(&sock);
+                self.backend = Some(Arc::new(LiveGsrBackend::new(sock)));
+            } else {
+                self.backend = None;
+            }
+
             let res = self.spawn(cmd, RecordingMode::Replay);
-            if let Err(e) = &res {
-                self.last_error = Some(e.to_string());
-                self.schedule_restart();
+            match &res {
+                Ok(()) => {
+                    self.capture_state = CaptureLifecycle::Running;
+                }
+                Err(e) => {
+                    self.capture_state = CaptureLifecycle::Failed;
+                    self.replay_state = ReplayLifecycle::Failed;
+                    self.last_error = Some(e.to_string());
+                    self.schedule_restart();
+                }
             }
             res
         }
 
+        pub fn is_session_recording(&self) -> bool {
+            self.session_state == SessionLifecycle::Recording
+                || self.mode == RecordingMode::Continuous
+        }
+
         pub fn start_recording(&mut self) -> Result<()> {
+            self.manual_stop_game = None;
+            if self.session_state == SessionLifecycle::Recording {
+                return Ok(());
+            }
+
+            // Unified Capture Engine path: start replay+IPC if needed, then start-replay-recording
+            // on the SAME encoder process so instant replay stays active!
+            if self.gsr_caps.unified_supported() || self.backend.is_some() {
+                if self.backend.is_none()
+                    || (self.process.is_none() && self.gsr_caps.version != "mock")
+                {
+                    self.start_replay()?;
+                }
+                if let Some(backend) = self.backend.clone() {
+                    if !backend.is_ready() {
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while Instant::now() < deadline && !backend.is_ready() {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                    self.session_state = SessionLifecycle::Starting;
+                    if let Err(e) = backend.start_replay_recording() {
+                        self.session_state = SessionLifecycle::Failed;
+                        self.last_error = Some(format!("Failed to start session recording: {e}"));
+                        return Err(e);
+                    }
+                    let game_name = self
+                        .current_game
+                        .clone()
+                        .or_else(|| {
+                            crate::hardware::game_detector::detect_current_game(&self.config.games)
+                                .map(|g| g.name)
+                        })
+                        .unwrap_or_else(|| "Desktop".to_string());
+                    let sid = generate_session_id(&game_name);
+                    let mut sess = GameSession::new(
+                        sid.clone(),
+                        game_name.clone(),
+                        SessionCaptureConfig {
+                            fps: self
+                                .profile
+                                .as_ref()
+                                .map(|p| p.fps)
+                                .filter(|&f| f > 0)
+                                .unwrap_or(self.config.fps),
+                            bitrate_kbps: self
+                                .profile
+                                .as_ref()
+                                .map(|p| p.bitrate_kbps)
+                                .filter(|&k| k > 0)
+                                .unwrap_or(self.config.bitrate_kbps),
+                            resolution: self
+                                .profile
+                                .as_ref()
+                                .map(|p| p.resolution.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| self.config.resolution.clone()),
+                            codec: self.config.video_codec.clone(),
+                        },
+                    );
+                    sess.status = SessionLifecycle::Recording;
+                    let mut store = SessionStore::load(&self.config.save_path);
+                    store.upsert(sess.clone());
+                    store.save(&self.config.save_path);
+
+                    if let Ok(mut guard) = self.shared.active_session_id.lock() {
+                        *guard = Some(sid);
+                    }
+                    if let Ok(mut marks) = self.shared.active_session_markers.lock() {
+                        marks.clear();
+                    }
+                    self.active_session = Some(sess);
+                    self.session_monotonic_start = Some(Instant::now());
+                    self.session_state = SessionLifecycle::Recording;
+                    self.last_error = None;
+                    if self.config.save_notification {
+                        notify_async(
+                            "fclip - Recording Started",
+                            &format!(
+                                "Recording session for {} (instant replay active)",
+                                game_name
+                            ),
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Legacy fallback when GSR lacks -ro/-ipc.
             if self.process.is_some() {
                 self.stop_process()?;
             }
 
             self.desired = RecordingMode::Continuous;
+            self.capture_state = CaptureLifecycle::Starting;
+            self.session_state = SessionLifecycle::Recording;
             self.last_error = None;
 
             let target_monitor = self.resolve_target_monitor();
@@ -1202,6 +1549,7 @@ mod linux {
             self.capture_target = target_monitor.clone();
 
             let mut cmd = self.build_command(&target_monitor);
+            self.start_card(&mut cmd, &target_monitor);
 
             let _ = std::fs::create_dir_all(&self.config.save_path);
             let detected = crate::hardware::game_detector::detect_current_game(&self.config.games);
@@ -1219,18 +1567,170 @@ mod linux {
                     .save_path
                     .join(format!("record_{}.mp4", timestamp))
             };
+            register_active_file(&save_target);
             cmd.arg("-o").arg(&save_target);
             self.current_record_path = Some(save_target);
             self.record_started = Some(SystemTime::now());
 
             let res = self.spawn(cmd, RecordingMode::Continuous);
-            if let Err(e) = &res {
-                self.last_error = Some(e.to_string());
-                // Fall back to the replay buffer instead of leaving nothing running.
-                self.desired = RecordingMode::Replay;
-                self.schedule_restart();
+            match &res {
+                Ok(()) => {
+                    self.capture_state = CaptureLifecycle::Running;
+                }
+                Err(e) => {
+                    self.capture_state = CaptureLifecycle::Failed;
+                    self.session_state = SessionLifecycle::Failed;
+                    self.last_error = Some(e.to_string());
+                    // Fall back to the replay buffer instead of leaving nothing running.
+                    self.desired = RecordingMode::Replay;
+                    self.schedule_restart();
+                }
             }
             res
+        }
+
+        /// Stops only the active full-session recording, leaving the replay buffer running.
+        pub fn stop_session_recording(&mut self) -> Result<()> {
+            self.manual_stop_game = self.current_game.clone();
+            if self.session_state == SessionLifecycle::Recording {
+                return self.finalize_active_session(true);
+            }
+            if self.mode == RecordingMode::Continuous {
+                self.stop_process()?;
+                self.session_state = SessionLifecycle::None;
+                if !self.config.is_game_mode() || self.current_game.is_some() {
+                    let _ = self.start_replay();
+                }
+            }
+            Ok(())
+        }
+
+        fn finalize_active_session(&mut self, notify: bool) -> Result<()> {
+            if self.session_state != SessionLifecycle::Recording {
+                return Ok(());
+            }
+            self.session_state = SessionLifecycle::Finalizing;
+            let raw_path = match self.backend.as_ref() {
+                Some(b) => b.stop_replay_recording(),
+                None => Err(anyhow::anyhow!(
+                    "No capture backend for session finalization"
+                )),
+            };
+            let mut sess = self.active_session.take();
+            let mono_start = self.session_monotonic_start.take();
+            let markers = self
+                .shared
+                .active_session_markers
+                .lock()
+                .map(|mut m| std::mem::take(&mut *m))
+                .unwrap_or_default();
+            if let Ok(mut sid) = self.shared.active_session_id.lock() {
+                *sid = None;
+            }
+
+            let base = self.config.save_path.clone();
+            let tracks = self
+                .shared
+                .track_names
+                .lock()
+                .map(|t| t.clone())
+                .unwrap_or_default();
+
+            match raw_path {
+                Ok(raw) => {
+                    let game_name = sess
+                        .as_ref()
+                        .map(|s| s.game.clone())
+                        .unwrap_or_else(|| "Desktop".into());
+                    let target_dir = if game_name == "Desktop" {
+                        base.clone()
+                    } else {
+                        base.join(&game_name)
+                    };
+                    let _ = std::fs::create_dir_all(&target_dir);
+                    let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+                    let name = if game_name == "Desktop" {
+                        format!("Session_{ts}.mp4")
+                    } else {
+                        crate::clip_index::game_file_name(&game_name, &format!("Session_{ts}.mp4"))
+                    };
+                    let final_path = crate::clip_index::free_path(target_dir.join(name));
+                    register_active_file(&final_path);
+                    let moved = if std::fs::rename(&raw, &final_path).is_ok() {
+                        final_path
+                    } else {
+                        raw
+                    };
+
+                    if let Some(ref mut s) = sess {
+                        s.ended_at = Some(SystemTime::now());
+                        s.duration_secs = mono_start
+                            .map(|st| st.elapsed().as_secs_f64())
+                            .unwrap_or_else(|| crate::clip_index::probe_duration(&moved));
+                        s.recording_path = Some(moved.clone());
+                        s.markers = markers.clone();
+                        s.status = SessionLifecycle::Completed;
+
+                        let mut store = SessionStore::load(&base);
+                        // Preserve any clips added by the background clip worker during the session.
+                        if let Some(existing) = store.sessions.iter().find(|ex| ex.id == s.id) {
+                            for c in &existing.clip_paths {
+                                if !s.clip_paths.contains(c) {
+                                    s.clip_paths.push(c.clone());
+                                }
+                            }
+                        }
+                        store.upsert(s.clone());
+                        store.save(&base);
+                    }
+
+                    let moved_bg = moved.clone();
+                    let shared = Arc::clone(&self.shared);
+                    std::thread::spawn(move || {
+                        let legacy_marks: Vec<crate::markers::Mark> = markers
+                            .iter()
+                            .map(|m| crate::markers::Mark {
+                                t: m.t_secs,
+                                kind: m.kind,
+                            })
+                            .collect();
+                        crate::markers::save(&base, &moved_bg, &legacy_marks);
+                        if !tracks.is_empty() {
+                            crate::tracks::save(&base, &moved_bg, &tracks);
+                        }
+                        generate_thumbnail(&base, &moved_bg);
+                        unregister_active_file(&moved_bg);
+                        crate::clip_index::index().refresh();
+                        if let Ok(mut last) = shared.last_saved.lock() {
+                            *last = Some(moved_bg.to_string_lossy().to_string());
+                        }
+                        shared.save_counter.fetch_add(1, Ordering::SeqCst);
+                        if notify {
+                            notify_async(
+                                "fclip - Session Saved",
+                                &format!(
+                                    "Saved session: {}",
+                                    moved_bg.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                            );
+                        }
+                    });
+                    self.session_state = SessionLifecycle::Completed;
+                    Ok(())
+                }
+                Err(e) => {
+                    if let Some(ref mut s) = sess {
+                        s.ended_at = Some(SystemTime::now());
+                        s.status = SessionLifecycle::Failed;
+                        let mut store = SessionStore::load(&base);
+                        store.upsert(s.clone());
+                        store.save(&base);
+                    }
+                    self.session_state = SessionLifecycle::Failed;
+                    self.last_error = Some(e.to_string());
+                    Err(e)
+                }
+            }
         }
 
         /// Sends SIGINT, waits for a clean exit and escalates to SIGKILL after `grace`.
@@ -1260,7 +1760,11 @@ mod linux {
 
         /// Stops whatever is running without changing what the user asked for.
         fn stop_process(&mut self) -> Result<()> {
+            if self.session_state == SessionLifecycle::Recording {
+                let _ = self.finalize_active_session(false);
+            }
             let was = self.mode;
+            self.capture_state = CaptureLifecycle::Stopping;
             // Finalizing a long mp4 can take a while; don't cut it off early.
             let grace = if was == RecordingMode::Continuous {
                 Duration::from_secs(10)
@@ -1269,6 +1773,12 @@ mod linux {
             };
             let clean = self.kill_process(grace);
             self.mode = RecordingMode::None;
+            self.capture_state = CaptureLifecycle::Idle;
+            self.replay_state = ReplayLifecycle::Disabled;
+            if self.gsr_caps.version != "mock" {
+                self.backend = None;
+            }
+            let _ = std::fs::remove_file(gsr_socket_path());
 
             if was == RecordingMode::Continuous {
                 if let Some(path) = self.current_record_path.take() {
@@ -1296,16 +1806,21 @@ mod linux {
                                 }
                             }
                             generate_thumbnail(&base, &path);
+                            unregister_active_file(&path);
+                            crate::clip_index::index().refresh();
                             if let Ok(mut last) = shared.last_saved.lock() {
                                 *last = Some(path.to_string_lossy().to_string());
                             }
                             shared.save_counter.fetch_add(1, Ordering::SeqCst);
                         });
                     } else if !clean {
+                        unregister_active_file(&path);
                         notify_async(
                             "fclip",
                             "Recording was interrupted; the file may be incomplete.",
                         );
+                    } else {
+                        unregister_active_file(&path);
                     }
                 }
             }
@@ -1315,6 +1830,18 @@ mod linux {
         pub fn stop(&mut self) -> Result<()> {
             self.desired = RecordingMode::None;
             self.next_restart = None;
+            if self.gsr_caps.version == "mock" {
+                if self.session_state == SessionLifecycle::Recording {
+                    let _ = self.finalize_active_session(false);
+                }
+                if let Some(b) = &self.backend {
+                    let _ = b.stop();
+                }
+                self.capture_state = CaptureLifecycle::Idle;
+                self.replay_state = ReplayLifecycle::Disabled;
+                self.mode = RecordingMode::None;
+                return Ok(());
+            }
             self.stop_process()
         }
 
@@ -1366,15 +1893,37 @@ mod linux {
 
                     if was == RecordingMode::Continuous {
                         notify_async("fclip - Recording stopped", &reason);
-                        self.current_record_path = None;
+                        if let Some(p) = self.current_record_path.take() {
+                            unregister_active_file(&p);
+                        }
                         // Don't silently start a new continuous file; go back to the replay buffer.
                         self.desired = RecordingMode::Replay;
+                    }
+                    self.capture_state = CaptureLifecycle::Failed;
+                    self.replay_state = ReplayLifecycle::Failed;
+                    if self.session_state == SessionLifecycle::Recording {
+                        if let Some(mut sess) = self.active_session.take() {
+                            sess.ended_at = Some(SystemTime::now());
+                            sess.status = SessionLifecycle::Failed;
+                            let mut store = SessionStore::load(&self.config.save_path);
+                            store.upsert(sess);
+                            store.save(&self.config.save_path);
+                        }
+                        self.session_state = SessionLifecycle::Failed;
                     }
                     if self.desired != RecordingMode::None {
                         self.restarts += 1;
                         self.schedule_restart();
                     }
                 }
+            }
+
+            if self.capture_state == CaptureLifecycle::Running
+                && self.replay_state == ReplayLifecycle::WarmingUp
+                && (self.started_at.elapsed() >= Duration::from_secs(2)
+                    || self.backend.as_ref().is_some_and(|b| b.is_ready()))
+            {
+                self.replay_state = ReplayLifecycle::Ready;
             }
 
             if self.process.is_none() && self.desired != RecordingMode::None {
@@ -1506,22 +2055,26 @@ mod linux {
             notify_async("fclip", &body);
         }
 
-        pub fn current_mode(&self) -> RecordingMode {
-            self.mode
-        }
-
         pub fn status(&mut self) -> StatusResponse {
-            let running = self.is_running();
+            let running = if self.gsr_caps.version == "mock" {
+                self.capture_state == CaptureLifecycle::Running
+            } else {
+                self.is_running()
+            };
+            let effective_mode = if self.session_state == SessionLifecycle::Recording {
+                RecordingMode::Continuous
+            } else if running {
+                self.mode
+            } else {
+                RecordingMode::None
+            };
+            let session_duration_secs = self
+                .session_monotonic_start
+                .map(|s| s.elapsed().as_secs())
+                .unwrap_or(0);
             StatusResponse {
-                recording: running && self.mode != RecordingMode::None,
-                mode: format!(
-                    "{:?}",
-                    if running {
-                        self.mode
-                    } else {
-                        RecordingMode::None
-                    }
-                ),
+                recording: running && effective_mode != RecordingMode::None,
+                mode: format!("{:?}", effective_mode),
                 is_installed: self.installed,
                 last_error: self.last_error.clone(),
                 warnings: self.warnings.clone(),
@@ -1539,11 +2092,37 @@ mod linux {
                 waiting_for_game: self.waiting_for_game,
                 captured_hotkey: None,
                 captured_hotkey_seq: 0,
+                capture_state: self.capture_state.as_str().to_string(),
+                replay_state: self.replay_state.as_str().to_string(),
+                session_state: self.session_state.as_str().to_string(),
+                active_session_id: self.active_session.as_ref().map(|s| s.id.clone()),
+                session_duration_secs,
+                replay_ready: running && self.replay_state == ReplayLifecycle::Ready,
+                session_recording: self.is_session_recording(),
+                pending_clip_requests: self.shared.pending_clip_requests.load(Ordering::SeqCst)
+                    as usize,
+                last_clip_error: self
+                    .shared
+                    .last_clip_error
+                    .lock()
+                    .ok()
+                    .and_then(|e| e.clone()),
+                gsr_unified_supported: self.gsr_caps.unified_supported(),
             }
         }
 
         pub fn save_replay(&mut self) -> Result<()> {
-            // gsr can hand back far more than `-r` (seen: 70 s for 30 s), so cut to the setting.
+            if let Some(backend) = self.backend.clone() {
+                return self.enqueue_clip_request(
+                    backend,
+                    self.config.replay_seconds,
+                    None,
+                    None,
+                    self.config.restart_replay_on_save,
+                    false,
+                );
+            }
+            // Legacy fallback (GSR < 5.10.2 without -ipc).
             if let Ok(mut t) = self.shared.pending_trim.lock() {
                 *t = Some(self.config.replay_seconds);
             }
@@ -1566,6 +2145,16 @@ mod linux {
             game: Option<String>,
             label: Option<String>,
         ) -> Result<()> {
+            if let Some(backend) = self.backend.clone() {
+                return self.enqueue_clip_request(
+                    backend,
+                    seconds.min(300),
+                    game,
+                    label,
+                    false,
+                    true,
+                );
+            }
             if let Ok(mut l) = self.shared.pending_label.lock() {
                 *l = label;
             }
@@ -1579,6 +2168,57 @@ mod linux {
                 *t = Some(seconds.min(300));
             }
             self.save_with_signal(libc::SIGRTMIN() + offset, game)
+        }
+
+        fn enqueue_clip_request(
+            &mut self,
+            backend: Arc<dyn CaptureBackend>,
+            seconds: u32,
+            game: Option<String>,
+            label: Option<String>,
+            restart_replay: bool,
+            use_exact_seconds: bool,
+        ) -> Result<()> {
+            if self.waiting_for_game {
+                anyhow::bail!(
+                    "No game is running. In Game mode the replay buffer starts when a game opens."
+                );
+            }
+            if self.capture_state != CaptureLifecycle::Running
+                || (self.gsr_caps.version != "mock" && !self.is_running())
+            {
+                anyhow::bail!("Replay buffer is not running");
+            }
+            let game = game.or_else(|| {
+                self.current_game.clone().or_else(|| {
+                    crate::hardware::game_detector::detect_current_game(&self.config.games)
+                        .map(|g| g.name)
+                })
+            });
+            let id = self.next_clip_id;
+            self.next_clip_id += 1;
+            let session_id = self.active_session.as_ref().map(|s| s.id.clone());
+            let req = ClipRequest::new(id, session_id, game, seconds, label);
+            self.shared
+                .pending_clip_requests
+                .fetch_add(1, Ordering::SeqCst);
+            if self
+                .clip_tx
+                .send(ClipJob {
+                    request: req,
+                    backend,
+                    base_save_path: self.config.save_path.clone(),
+                    restart_replay,
+                    use_exact_seconds,
+                })
+                .is_err()
+            {
+                self.shared
+                    .pending_clip_requests
+                    .fetch_sub(1, Ordering::SeqCst);
+                anyhow::bail!("Clip worker thread is not running");
+            }
+            Ok(())
         }
 
         fn save_with_signal(&mut self, signal: libc::c_int, game: Option<String>) -> Result<()> {
@@ -1603,15 +2243,13 @@ mod linux {
             if !send_signal(pid, signal) {
                 anyhow::bail!("Failed to signal gpu-screen-recorder");
             }
-            if self.config.save_sound {
-                crate::sound::play_save_sound(&self.config.save_sound_path);
-            }
             Ok(())
         }
 
-        /// Remembers this moment; it shows as a marker in clips that contain it.
+        /// Remembers this moment; it shows as a marker in clips and sessions that contain it.
         pub fn add_marker(&mut self) -> Result<()> {
-            if !self.is_running() {
+            let running = self.capture_state == CaptureLifecycle::Running || self.is_running();
+            if !running {
                 anyhow::bail!("Nothing is being recorded");
             }
             self.push_marks(crate::markers::MarkKind::Marker, 1);
@@ -1624,12 +2262,27 @@ mod linux {
         fn push_marks(&mut self, kind: crate::markers::MarkKind, count: u32) {
             let now = SystemTime::now();
             if let Ok(mut marks) = self.shared.markers.lock() {
+                // Keep replay marks for up to 2 hours, but active session markers are
+                // stored separately and never pruned during a session.
                 marks.retain(|(m, _)| {
                     now.duration_since(*m)
                         .map(|d| d.as_secs() < 7200)
                         .unwrap_or(false)
                 });
                 marks.extend(std::iter::repeat_n((now, kind), count as usize));
+            }
+            if let Some(mono) = self.session_monotonic_start {
+                let t_secs = mono.elapsed().as_secs_f64();
+                if let Ok(mut smarks) = self.shared.active_session_markers.lock() {
+                    for _ in 0..count {
+                        smarks.push(SessionMarker {
+                            t_secs,
+                            wall_time: now,
+                            kind,
+                            label: None,
+                        });
+                    }
+                }
             }
         }
 
@@ -1701,7 +2354,7 @@ mod linux {
         }
 
         /// Called every few seconds by the daemon with the game that is running (if any).
-        /// Starts/stops the buffer in game mode and applies per-game profiles.
+        /// Starts/stops the buffer in game mode, manages gaming sessions, and applies per-game profiles.
         pub fn on_game_tick(&mut self, game: Option<String>) {
             if game.is_some() {
                 self.no_game_ticks = 0;
@@ -1714,23 +2367,47 @@ mod linux {
             } else {
                 game
             };
-            let changed = game != self.current_game;
+            let prev_game = self.current_game.clone();
+            let changed = game != prev_game;
             self.current_game = game.clone();
 
-            if self.config.auto_record_sessions {
-                if game.is_some() && self.mode != RecordingMode::Continuous {
-                    self.profile = game.as_deref().and_then(|g| self.config.profile_for(g));
-                    let _ = self.start_recording();
-                    return;
+            // Clear manual-stop suppression once the game exits or switches to another game.
+            if changed {
+                if let Some(ref stopped) = self.manual_stop_game {
+                    if game.as_deref() != Some(stopped.as_str()) {
+                        self.manual_stop_game = None;
+                    }
                 }
-                if game.is_none() && self.mode == RecordingMode::Continuous {
+            }
+
+            // Switching between games while a session is recording: finalize the old session first.
+            if changed && self.is_session_recording() {
+                if let Some(ref active) = self.active_session {
+                    if game.as_deref() != Some(active.game.as_str()) {
+                        let _ = self.finalize_active_session(true);
+                    }
+                } else if self.mode == RecordingMode::Continuous {
                     let _ = self.stop_process();
-                    if self.config.is_game_mode() {
-                        self.desired = RecordingMode::None;
-                        self.next_restart = None;
-                        self.waiting_for_game = true;
-                        self.capture_target.clear();
+                }
+            }
+
+            if self.config.auto_record_sessions {
+                if let Some(ref g) = game {
+                    let manually_stopped = self.manual_stop_game.as_deref() == Some(g.as_str());
+                    if !self.is_session_recording() && !manually_stopped {
+                        self.profile = self.config.profile_for(g);
+                        let _ = self.start_recording();
+                        return;
+                    }
+                } else if self.is_session_recording() {
+                    if self.session_state == SessionLifecycle::Recording {
+                        let _ = self.finalize_active_session(true);
                     } else {
+                        let _ = self.stop_process();
+                    }
+                    if self.config.is_game_mode() {
+                        self.enter_game_wait();
+                    } else if self.capture_state != CaptureLifecycle::Running {
                         let _ = self.start_replay();
                     }
                     return;
@@ -1989,6 +2666,101 @@ mod linux {
             let (args, tracks) = build_gsr_audio_args(&cfg, true, &[], &[], false);
             assert_eq!(args, vec!["my_sink", "default_input"]);
             assert_eq!(tracks, vec!["game", "mic"]);
+        }
+
+        #[test]
+        fn unified_capture_simultaneous_session_and_clips() {
+            let dir =
+                std::env::temp_dir().join(format!("fclip-unified-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut cfg = Config::default();
+            cfg.save_path = dir.clone();
+            cfg.save_sound = false;
+            cfg.save_notification = false;
+            cfg.replay_seconds = 30;
+
+            let mock = Arc::new(crate::gsr_ipc::MockCaptureBackend::new(dir.clone()));
+            let mut rec = Recorder::with_mock_backend(cfg, mock.clone());
+            rec.on_game_tick(Some("Counter-Strike 2".into()));
+
+            rec.start_recording().unwrap();
+            assert!(rec.is_session_recording());
+            assert!(mock.recording_active.load(Ordering::SeqCst));
+
+            // Rapid consecutive clip requests with different durations & labels.
+            rec.save_replay().unwrap();
+            rec.save_last_named(15, Some("Counter-Strike 2".into()), Some("3K".into()))
+                .unwrap();
+            rec.save_last_named(10, Some("Counter-Strike 2".into()), Some("clutch".into()))
+                .unwrap();
+            rec.add_marker().unwrap();
+
+            // Wait for background clip worker to finish all 3 requests.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && rec.status().save_counter < 3 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(rec.status().save_counter, 3);
+            assert!(rec.is_session_recording());
+            assert!(mock.recording_active.load(Ordering::SeqCst));
+
+            // Stop session recording: replay remains running, session is finalized.
+            rec.stop_session_recording().unwrap();
+            assert!(!rec.is_session_recording());
+            assert!(!mock.recording_active.load(Ordering::SeqCst));
+
+            let store = SessionStore::load(&dir);
+            assert_eq!(store.sessions.len(), 1);
+            assert_eq!(store.sessions[0].game, "Counter-Strike 2");
+            assert_eq!(store.sessions[0].status, SessionLifecycle::Completed);
+            assert_eq!(store.sessions[0].clip_paths.len(), 3);
+            assert_eq!(store.sessions[0].markers.len(), 1);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn manual_stop_prevents_auto_restart_and_game_switch_creates_new_session() {
+            let dir =
+                std::env::temp_dir().join(format!("fclip-switch-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut cfg = Config::default();
+            cfg.save_path = dir.clone();
+            cfg.save_sound = false;
+            cfg.save_notification = false;
+            cfg.auto_record_sessions = true;
+
+            let mock = Arc::new(crate::gsr_ipc::MockCaptureBackend::new(dir.clone()));
+            let mut rec = Recorder::with_mock_backend(cfg, mock.clone());
+
+            // Launch Game A -> auto starts session A.
+            rec.on_game_tick(Some("GameA".into()));
+            assert!(rec.is_session_recording());
+            assert_eq!(rec.active_session.as_ref().unwrap().game, "GameA");
+
+            // Manual stop while Game A is still open -> must NOT auto-restart on next tick.
+            rec.stop_session_recording().unwrap();
+            assert!(!rec.is_session_recording());
+            rec.on_game_tick(Some("GameA".into()));
+            assert!(!rec.is_session_recording());
+
+            // Switch to Game B -> starts new session B!
+            rec.on_game_tick(Some("GameB".into()));
+            assert!(rec.is_session_recording());
+            assert_eq!(rec.active_session.as_ref().unwrap().game, "GameB");
+
+            // Switch to Game C -> finalizes Game B and starts Game C!
+            rec.on_game_tick(Some("GameC".into()));
+            assert!(rec.is_session_recording());
+            assert_eq!(rec.active_session.as_ref().unwrap().game, "GameC");
+
+            let store = SessionStore::load(&dir);
+            assert_eq!(store.sessions.len(), 3);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]

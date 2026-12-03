@@ -17,7 +17,7 @@ use super::state::{GuiState, NavigationTab};
 use super::theme::{apply_theme, M3Shapes, MonetPaletteKind, MonetTheme};
 use super::views::about_view::render_about;
 use super::views::home_view::render_home;
-use super::views::library_view::{render_library, ClipMetadata};
+use super::views::library_view::{render_favorites, render_library, render_sessions, ClipMetadata};
 use super::views::player_view::{render_fullscreen, render_player, PlayerState};
 use super::views::settings_view::{render_settings, SettingsHardwareContext};
 
@@ -52,6 +52,23 @@ pub struct FclipApp {
 }
 
 static IPC_SENDER: std::sync::OnceLock<Mutex<Sender<ipc::Command>>> = std::sync::OnceLock::new();
+static IPC_ERRORS: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+
+fn push_ipc_error(msg: String) {
+    let list = IPC_ERRORS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = list.lock() {
+        g.push(msg);
+    }
+}
+
+fn drain_ipc_errors() -> Vec<String> {
+    let Some(list) = IPC_ERRORS.get() else {
+        return Vec::new();
+    };
+    list.lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
 
 fn spawn_ipc_worker(
     shared: Arc<Mutex<Option<ipc::StatusResponse>>>,
@@ -61,7 +78,25 @@ fn spawn_ipc_worker(
     std::thread::spawn(move || loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(cmd) => {
-                let _ = FclipApp::send_ipc_command(cmd);
+                match ipc::send_detailed(cmd) {
+                    Ok(ipc::Response::Error(err)) => {
+                        push_ipc_error(err);
+                        ctx.request_repaint();
+                    }
+                    Err(ipc::IpcError::NotRunning) => {
+                        push_ipc_error("fclip daemon is not running".into());
+                        ctx.request_repaint();
+                    }
+                    Err(ipc::IpcError::Timeout) => {
+                        push_ipc_error("Daemon request timed out".into());
+                        ctx.request_repaint();
+                    }
+                    Err(ipc::IpcError::Other(err)) => {
+                        push_ipc_error(format!("IPC error: {err}"));
+                        ctx.request_repaint();
+                    }
+                    Ok(_) => {}
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -437,6 +472,28 @@ impl eframe::App for FclipApp {
                                 ui,
                             );
                         }
+                        NavigationTab::Sessions => {
+                            render_sessions(
+                                &self.config.save_path,
+                                &mut self.state.search_query,
+                                &mut self.state.selected_game_filter,
+                                &mut self.player_state,
+                                &self.theme,
+                                ui,
+                            );
+                        }
+                        NavigationTab::Favorites => {
+                            render_favorites(
+                                &mut self.cached_clips,
+                                &mut self.last_clip_refresh,
+                                &self.config.save_path,
+                                &mut self.state.search_query,
+                                &mut self.state.selected_game_filter,
+                                &mut self.player_state,
+                                &self.theme,
+                                ui,
+                            );
+                        }
                         NavigationTab::Settings => {
                             if self.available_monitors.is_empty() {
                                 self.available_monitors = get_monitors();
@@ -482,6 +539,9 @@ impl eframe::App for FclipApp {
             None => {}
         }
 
+        for err in drain_ipc_errors() {
+            self.toasts.push(ToastKind::Error, err);
+        }
         self.toasts.show(ctx, &self.theme);
 
         if crate::gui::views::welcome_view::render_welcome(

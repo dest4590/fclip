@@ -75,9 +75,11 @@ pub fn render_nav_rail(
                 (
                     NavigationTab::Library,
                     IconKind::Library,
-                    "Library",
+                    "Clips",
                     Some(clip_count),
                 ),
+                (NavigationTab::Sessions, IconKind::Video, "Sessions", None),
+                (NavigationTab::Favorites, IconKind::Star, "Favorites", None),
                 (NavigationTab::Settings, IconKind::Gear, "Settings", None),
                 (NavigationTab::About, IconKind::Info, "About", None),
             ];

@@ -124,6 +124,11 @@ pub struct Config {
     pub cleanup_max_gb: u32,
     pub cleanup_old_enabled: bool,
     pub cleanup_old_days: u32,
+    /// Separate retention policy for full-session recordings (0 = use clip limit).
+    #[serde(default)]
+    pub cleanup_sessions_max_gb: u32,
+    #[serde(default)]
+    pub cleanup_sessions_old_days: u32,
     /// "auto" uses the Wayland GlobalShortcuts portal when available plus X11 grabs.
     pub hotkey_backend: String,
     /// Share: fall back to third-party SSH tunnels when Cloudflare doesn't work.
@@ -462,6 +467,8 @@ impl Default for Config {
             cleanup_max_gb: 50,
             cleanup_old_enabled: false,
             cleanup_old_days: 30,
+            cleanup_sessions_max_gb: 0,
+            cleanup_sessions_old_days: 14,
             hotkey_backend: "auto".into(),
             share_allow_ssh_fallback: false,
             first_run_done: false,

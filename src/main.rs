@@ -4,6 +4,7 @@ mod audio_apps;
 
 pub mod app_icons;
 mod av_sync;
+mod capture_state;
 mod cleanup;
 mod cli;
 mod client;
@@ -15,6 +16,7 @@ mod denoise;
 mod export;
 mod favorites;
 mod focus;
+mod gsr_ipc;
 mod gui;
 mod hardware;
 
@@ -27,6 +29,7 @@ mod merge;
 mod notes;
 mod recorder;
 mod rename;
+mod session;
 mod sound;
 pub mod tracks;
 mod tray;

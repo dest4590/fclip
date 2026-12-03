@@ -1772,7 +1772,11 @@ fn temp_output(output: &Path) -> PathBuf {
 
 pub fn start(req: ExportRequest) -> ExportJob {
     let duration = (req.end - req.start).max(0.05);
-    let output = req.output.clone();
+    let output = if req.output == req.input {
+        crate::clip_index::free_path(req.output.clone())
+    } else {
+        req.output.clone()
+    };
     let limit = size_limit(req.preset);
     run_job(
         duration,
@@ -1896,11 +1900,14 @@ pub(crate) fn run_job(
             if !good_enough(bytes) && pass + 1 < count {
                 continue;
             }
+            crate::session::register_active_file(&output);
             if std::fs::rename(&tmp, &output).is_err() {
+                crate::session::unregister_active_file(&output);
                 *state.lock().unwrap() =
                     ExportState::Failed("could not move the exported file into place".into());
                 return;
             }
+            crate::session::unregister_active_file(&output);
             crate::clip_index::index().refresh();
             *state.lock().unwrap() = ExportState::Done {
                 path: output.clone(),

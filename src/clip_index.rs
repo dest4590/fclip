@@ -391,7 +391,7 @@ fn list_videos(save_path: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
                 .map(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
                 .unwrap_or(false);
             // Skip files that are still being written by an in-progress export/recording.
-            if is_video && meta.len() > 1024 {
+            if is_video && meta.len() > 1024 && !crate::session::is_active_file(&path) {
                 out.push((path, meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)));
             }
         }

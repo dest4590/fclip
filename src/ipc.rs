@@ -6,6 +6,8 @@ pub enum Command {
     StartReplay,
     SaveReplay,
     StartRecording,
+    /// Stop only the active full-session recording while keeping instant replay running.
+    StopRecording,
     Stop,
     ReloadConfig,
     ConfigureHotkeys,
@@ -47,6 +49,27 @@ pub struct StatusResponse {
     pub captured_hotkey: Option<crate::hotkeys::HotkeyEvent>,
     #[serde(default)]
     pub captured_hotkey_seq: u64,
+    /// Unified capture engine states.
+    #[serde(default)]
+    pub capture_state: String,
+    #[serde(default)]
+    pub replay_state: String,
+    #[serde(default)]
+    pub session_state: String,
+    #[serde(default)]
+    pub active_session_id: Option<String>,
+    #[serde(default)]
+    pub session_duration_secs: u64,
+    #[serde(default)]
+    pub replay_ready: bool,
+    #[serde(default)]
+    pub session_recording: bool,
+    #[serde(default)]
+    pub pending_clip_requests: usize,
+    #[serde(default)]
+    pub last_clip_error: Option<String>,
+    #[serde(default)]
+    pub gsr_unified_supported: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -268,6 +291,10 @@ fn handle_command(
         },
         Command::StartRecording => match recorder.lock() {
             Ok(mut rec) => result(rec.start_recording()),
+            Err(_) => Response::Error("Lock failed".into()),
+        },
+        Command::StopRecording => match recorder.lock() {
+            Ok(mut rec) => result(rec.stop_session_recording()),
             Err(_) => Response::Error("Lock failed".into()),
         },
         Command::Stop => match recorder.lock() {

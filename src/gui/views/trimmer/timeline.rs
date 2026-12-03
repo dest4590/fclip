@@ -290,6 +290,30 @@ fn cache_dir(video: &Path) -> PathBuf {
         .join(format!("{:016x}", h.finish()))
 }
 
+/// Picks a clean ruler tick interval (in seconds) for the visible span.
+pub fn adaptive_tick_interval(view_span_secs: f32) -> f32 {
+    let candidates = [
+        0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+    ];
+    let target = (view_span_secs / 8.0).max(0.25);
+    *candidates.iter().find(|&&c| c >= target).unwrap_or(&600.0)
+}
+
+/// Converts a timestamp in seconds to an X coordinate in `[strip.left(), strip.right()]`
+/// given `dur`, `zoom`, and `scroll` (0.0..=1.0).
+pub fn time_to_x(secs: f32, dur: f32, zoom: f32, scroll: f32, left: f32, width: f32) -> f32 {
+    let span = (dur / zoom.max(1.0)).max(0.05);
+    let view_start = scroll * dur;
+    left + ((secs - view_start) / span) * width
+}
+
+/// Converts an X coordinate in `strip` back to seconds in `[0.0, dur]`.
+pub fn x_to_time(x: f32, dur: f32, zoom: f32, scroll: f32, left: f32, width: f32) -> f32 {
+    let span = (dur / zoom.max(1.0)).max(0.05);
+    let view_start = scroll * dur;
+    (view_start + ((x - left) / width.max(1.0)) * span).clamp(0.0, dur)
+}
+
 /// Draws the timeline and returns a seek target when the user scrubs or drags a handle.
 pub fn render_timeline(
     ui: &mut egui::Ui,
@@ -298,8 +322,8 @@ pub fn render_timeline(
 ) -> Option<Duration> {
     let mut seek = None;
     let width = ui.available_width();
-    // Taller on wide windows, so the filmstrip doesn't turn into a thin ribbon.
-    let strip_h = (width * 0.045).clamp(64.0, 104.0);
+    let strip_h = state.timeline_height.clamp(64.0, 220.0);
+    let ruler_h = 18.0;
 
     let num_overlays = state.export.overlays.len();
     let lane_h = 16.0;
@@ -311,11 +335,15 @@ pub fn render_timeline(
     };
 
     let (outer, _) = ui.allocate_exact_size(
-        Vec2::new(width, strip_h + 24.0 + lanes_total_h),
+        Vec2::new(width, ruler_h + strip_h + 24.0 + lanes_total_h),
         Sense::hover(),
     );
+    let ruler_rect = Rect::from_min_size(
+        outer.min + Vec2::new(10.0, 0.0),
+        Vec2::new(width - 20.0, ruler_h),
+    );
     let strip = Rect::from_min_size(
-        outer.min + Vec2::new(10.0, 4.0),
+        outer.min + Vec2::new(10.0, ruler_h + 4.0),
         Vec2::new(width - 20.0, strip_h - 8.0),
     );
     let resp = ui.interact(
@@ -323,11 +351,67 @@ pub fn render_timeline(
         ui.scope_id().with("trim_timeline"),
         Sense::click_and_drag(),
     );
-    let painter = ui.painter();
 
     let dur = state.duration.as_secs_f32().max(0.1);
-    let x_of = |secs: f32| strip.left() + (secs / dur).clamp(0.0, 1.0) * strip.width();
-    let secs_of = |x: f32| ((x - strip.left()) / strip.width()).clamp(0.0, 1.0) * dur;
+    // Handle cursor-centered zoom (Ctrl+Wheel or scroll wheel over timeline) and horizontal pan.
+    if resp.hovered() {
+        let (scroll_delta, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
+        if ctrl && scroll_delta.y.abs() > 0.1 {
+            let factor = if scroll_delta.y > 0.0 {
+                1.18
+            } else {
+                1.0 / 1.18
+            };
+            let cursor_frac = ui
+                .input(|i| i.pointer.hover_pos())
+                .map(|p| ((p.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0))
+                .unwrap_or(0.5);
+            state.zoom_timeline_at(factor, cursor_frac);
+        } else if scroll_delta.x.abs() > 0.1 && state.timeline_zoom > 1.0 {
+            let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
+            let step = -scroll_delta.x / (strip.width().max(1.0) * state.timeline_zoom);
+            state.timeline_scroll = (state.timeline_scroll + step).clamp(0.0, max_scroll);
+        }
+    }
+
+    let zoom = state.timeline_zoom.max(1.0);
+    let scroll = state.timeline_scroll;
+    let x_of = |secs: f32| time_to_x(secs, dur, zoom, scroll, strip.left(), strip.width());
+    let secs_of = |x: f32| x_to_time(x, dur, zoom, scroll, strip.left(), strip.width());
+
+    // Adaptive time ruler
+    let view_span = dur / zoom;
+    let view_start = scroll * dur;
+    let view_end = (view_start + view_span).min(dur);
+    let tick_step = adaptive_tick_interval(view_span);
+    let first_tick = (view_start / tick_step).floor() * tick_step;
+    let ruler_painter = ui.painter();
+    let mut t_tick = first_tick;
+    while t_tick <= view_end + 0.001 {
+        if t_tick >= view_start - 0.001 {
+            let tx = x_of(t_tick);
+            if tx >= ruler_rect.left() - 2.0 && tx <= ruler_rect.right() + 2.0 {
+                ruler_painter.line_segment(
+                    [
+                        Pos2::new(tx, ruler_rect.bottom() - 5.0),
+                        Pos2::new(tx, ruler_rect.bottom()),
+                    ],
+                    Stroke::new(1.0, theme.outline_variant),
+                );
+                let label = format_time(Duration::from_secs_f32(t_tick.max(0.0)));
+                ruler_painter.text(
+                    Pos2::new(tx + 3.0, ruler_rect.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    label,
+                    FontId::proportional(10.5),
+                    theme.on_surface_variant,
+                );
+            }
+        }
+        t_tick += tick_step;
+    }
+
+    let painter = ui.painter();
 
     // Filmstrip, or a plain track while frames are still being extracted.
     let rounding = CornerRadius::same(8);
@@ -397,37 +481,52 @@ pub fn render_timeline(
             .unwrap_or(false)
     };
     if resp.drag_started() || (resp.clicked() && state.active_drag.is_none()) {
-        state.active_drag = Some(
-            if near(x_in)
-                && (!near(x_out) || pointer.map(|p| p.x < (x_in + x_out) / 2.0).unwrap_or(true))
-            {
-                TimelineDragTarget::MarkIn
-            } else if near(x_out) {
-                TimelineDragTarget::MarkOut
-            } else if resp.drag_started()
-                && pointer
-                    .map(|p| {
-                        p.x > x_in + 12.0
-                            && p.x < x_out - 12.0
-                            && p.y > strip.top() - 8.0
-                            && p.y < strip.bottom() + 8.0
-                    })
-                    .unwrap_or(false)
-            {
-                let anchor_secs = pointer.map(|p| secs_of(p.x)).unwrap_or(0.0);
-                TimelineDragTarget::Selection {
-                    anchor_secs,
-                    orig_start: state.trim_start.as_secs_f32(),
-                    orig_end: state.trim_end.as_secs_f32(),
-                }
-            } else {
-                TimelineDragTarget::Playhead
-            },
-        );
+        let target = if near(x_in)
+            && (!near(x_out) || pointer.map(|p| p.x < (x_in + x_out) / 2.0).unwrap_or(true))
+        {
+            state.push_undo();
+            TimelineDragTarget::MarkIn
+        } else if near(x_out) {
+            state.push_undo();
+            TimelineDragTarget::MarkOut
+        } else if resp.drag_started()
+            && pointer
+                .map(|p| {
+                    p.x > x_in + 12.0
+                        && p.x < x_out - 12.0
+                        && p.y > strip.top() - 8.0
+                        && p.y < strip.bottom() + 8.0
+                })
+                .unwrap_or(false)
+        {
+            state.push_undo();
+            let anchor_secs = pointer.map(|p| secs_of(p.x)).unwrap_or(0.0);
+            TimelineDragTarget::Selection {
+                anchor_secs,
+                orig_start: state.trim_start.as_secs_f32(),
+                orig_end: state.trim_end.as_secs_f32(),
+            }
+        } else {
+            TimelineDragTarget::Playhead
+        };
+        state.active_drag = Some(target);
     }
     if let (Some(target), Some(p)) = (state.active_drag, pointer) {
         if resp.dragged() || resp.clicked() || resp.drag_started() {
-            let t = secs_of(p.x);
+            let mut t = secs_of(p.x);
+            if state.snap_enabled && !matches!(target, TimelineDragTarget::Playhead) {
+                let mut snap_candidates: Vec<f32> = all_marks(state)
+                    .into_iter()
+                    .map(|(m, _)| m as f32)
+                    .collect();
+                snap_candidates.push(state.current_time.as_secs_f32());
+                if let Some(snapped) = snap_candidates
+                    .into_iter()
+                    .find(|&c| (x_of(c) - p.x).abs() < 8.0)
+                {
+                    t = snapped;
+                }
+            }
             let min_len = 0.1;
             match target {
                 TimelineDragTarget::MarkIn => {
@@ -861,5 +960,24 @@ mod tests {
         assert!(vaapi_args.contains(&"-hwaccel_device".to_string()));
         assert!(vaapi_args.contains(&"/dev/dri/renderD128".to_string()));
         assert!(vaapi_args.contains(&"scale=-2:120".to_string()));
+    }
+
+    #[test]
+    fn timeline_zoom_and_coordinate_roundtrip() {
+        let dur = 3600.0; // 1 hour session
+        let left = 100.0;
+        let width = 1000.0;
+        let zoom = 4.0;
+        let scroll = 0.25; // visible window: 900s .. 1800s
+
+        let x = time_to_x(1350.0, dur, zoom, scroll, left, width);
+        assert!((x - 600.0).abs() < 0.01);
+
+        let t = x_to_time(x, dur, zoom, scroll, left, width);
+        assert!((t - 1350.0).abs() < 0.01);
+
+        assert_eq!(adaptive_tick_interval(4.0), 0.5);
+        assert_eq!(adaptive_tick_interval(120.0), 15.0);
+        assert_eq!(adaptive_tick_interval(3600.0), 600.0);
     }
 }

@@ -30,6 +30,7 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64, SystemTime)>) 
             .and_then(|e| e.to_str())
             .map(|e| crate::clip_index::VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
             .unwrap_or(false)
+            && !crate::session::is_active_file(&path)
         {
             out.push((
                 path,
@@ -93,14 +94,49 @@ pub fn plan_old(save_path: &Path, days: u32) -> Vec<(PathBuf, u64)> {
     victims
 }
 
+/// Returns true if `path` is a full-session recording rather than an independent replay clip.
+fn is_session_file(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.contains("_Session_") || name.starts_with("Session_") || name.starts_with("record_")
+}
+
 pub fn enforce(config: &Config) -> Option<CleanupResult> {
     let mut result = CleanupResult {
         removed: 0,
         freed_bytes: 0,
     };
 
-    if config.cleanup_old_enabled && config.cleanup_old_days > 0 {
-        for (path, size) in plan_old(&config.save_path, config.cleanup_old_days) {
+    if config.cleanup_old_enabled
+        && (config.cleanup_old_days > 0 || config.cleanup_sessions_old_days > 0)
+    {
+        let max_days = config
+            .cleanup_old_days
+            .max(config.cleanup_sessions_old_days);
+        let min_days = if config.cleanup_sessions_old_days > 0 && config.cleanup_old_days > 0 {
+            config
+                .cleanup_old_days
+                .min(config.cleanup_sessions_old_days)
+        } else {
+            max_days
+        };
+        for (path, size) in plan_old(&config.save_path, min_days) {
+            let is_sess = is_session_file(&path);
+            let required_days = if is_sess && config.cleanup_sessions_old_days > 0 {
+                config.cleanup_sessions_old_days
+            } else if !is_sess && config.cleanup_old_days > 0 {
+                config.cleanup_old_days
+            } else {
+                continue;
+            };
+            let is_old_enough = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                .map(|d| d.as_secs() >= required_days as u64 * 86400)
+                .unwrap_or(false);
+            if !is_old_enough {
+                continue;
+            }
             if std::fs::remove_file(&path).is_ok() {
                 let _ = std::fs::remove_file(crate::clip_index::thumb_path_for(
                     &config.save_path,

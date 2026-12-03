@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 pub enum NavigationTab {
     Home,
     Library,
+    Sessions,
+    Favorites,
     Settings,
     About,
 }

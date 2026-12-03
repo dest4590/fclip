@@ -40,8 +40,20 @@ pub fn render_home(
 ) {
     refresh_clips(clips, last_refresh, &config.save_path);
 
-    let is_continuous = status.map(|s| s.mode == "Continuous").unwrap_or(false);
-    let is_replay = status.map(|s| s.mode == "Replay").unwrap_or(false);
+    let session_recording = status
+        .map(|s| s.session_recording || s.mode == "Continuous")
+        .unwrap_or(false);
+    let replay_ready = status.map(|s| s.replay_ready).unwrap_or(false);
+    let replay_warming = status
+        .map(|s| s.replay_state == "WarmingUp")
+        .unwrap_or(false);
+    let waiting_for_game = status.map(|s| s.waiting_for_game).unwrap_or(false);
+    let is_replay = status
+        .map(|s| s.mode == "Replay" || s.replay_ready || s.replay_state == "WarmingUp")
+        .unwrap_or(false);
+    let detected_game = status.and_then(|s| s.game.as_deref());
+    let session_duration_secs = status.map(|s| s.session_duration_secs).unwrap_or(0);
+    let pending_clips = status.map(|s| s.pending_clip_requests).unwrap_or(0);
 
     let hotkey_str = format_hotkey(config.hotkey_replay, config.hotkey_replay_mod);
 
@@ -99,14 +111,58 @@ pub fn render_home(
             }
 
             if let Some(st) = status {
-                if let Some(err) = &st.last_error {
+                if !st.is_installed {
                     ui.add_space(10.0);
                     notice_banner(
                         ui,
                         theme,
                         theme.error,
                         IconKind::Warning,
-                        &format!("{}: {}", "Recorder problem", err),
+                        "GPU Screen Recorder is not installed or not found in PATH. Check Settings -> Capture.",
+                        true,
+                    );
+                }
+                if let Some(err) = &st.last_error {
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(theme.error_container)
+                        .corner_radius(M3Shapes::MEDIUM)
+                        .inner_margin(Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                m3_vector_icon(ui, IconKind::Warning, 16.0, theme.on_error_container);
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!("Capture issue: {}", err))
+                                        .size(13.0)
+                                        .color(theme.on_error_container),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if m3_small_button_colored(
+                                            ui,
+                                            theme,
+                                            "Retry Capture",
+                                            theme.error,
+                                        )
+                                        .clicked()
+                                        {
+                                            on_command(ipc::Command::StartReplay);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+                if let Some(cerr) = &st.last_clip_error {
+                    ui.add_space(8.0);
+                    notice_banner(
+                        ui,
+                        theme,
+                        theme.error,
+                        IconKind::Warning,
+                        &format!("Last clip failed: {}", cerr),
                         true,
                     );
                 }
@@ -130,6 +186,99 @@ pub fn render_home(
 
             ui.add_space(14.0);
 
+            // Gaming-first Active Session & Instant Replay header strip
+            egui::Frame::NONE
+                .fill(theme.surface_container)
+                .stroke(Stroke::new(1.0, theme.outline_variant))
+                .corner_radius(M3Shapes::LARGE)
+                .inner_margin(Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let game_label = match detected_game {
+                            Some(g) => g.to_string(),
+                            None if waiting_for_game => "Waiting for game...".to_string(),
+                            None => "Desktop".to_string(),
+                        };
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&game_label)
+                                        .size(18.0)
+                                        .strong()
+                                        .color(theme.on_surface),
+                                );
+                                ui.add_space(8.0);
+                                if session_recording {
+                                    let dur = crate::clip_index::format_duration(
+                                        session_duration_secs as f64,
+                                    );
+                                    m3_badge(
+                                        ui,
+                                        theme,
+                                        &format!("REC {}", dur),
+                                        Some(theme.error_container),
+                                    );
+                                }
+                                if pending_clips > 0 {
+                                    m3_badge(
+                                        ui,
+                                        theme,
+                                        "SAVING CLIP...",
+                                        Some(theme.primary_container),
+                                    );
+                                } else if replay_ready {
+                                    m3_badge(
+                                        ui,
+                                        theme,
+                                        &format!("REPLAY READY ({}s)", config.replay_seconds),
+                                        Some(theme.surface_container_high),
+                                    );
+                                } else if replay_warming {
+                                    m3_badge(
+                                        ui,
+                                        theme,
+                                        "WARMING UP",
+                                        Some(theme.surface_container_high),
+                                    );
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Clip hotkey: {} ({}s)  •  {}",
+                                    hotkey_str,
+                                    config.replay_seconds,
+                                    if config.auto_record_sessions {
+                                        "Auto-record sessions ON"
+                                    } else {
+                                        "Manual session recording"
+                                    }
+                                ))
+                                .size(12.5)
+                                .color(theme.on_surface_variant),
+                            );
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if (replay_ready || is_replay)
+                                    && m3_filled_button_sized(
+                                        ui,
+                                        theme,
+                                        &format!("Save Clip ({})", hotkey_str),
+                                        Vec2::new(150.0, 34.0),
+                                    )
+                                    .clicked()
+                                {
+                                    on_command(ipc::Command::SaveReplay);
+                                }
+                            },
+                        );
+                    });
+                });
+
+            ui.add_space(12.0);
+
             let available_w = ui.available_width();
             let card_spacing = 10.0;
             let card_width = ((available_w - (card_spacing * 3.0)) / 4.0).max(140.0);
@@ -139,8 +288,12 @@ pub fn render_home(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = card_spacing;
 
-                let (rep_st, rep_active) = if is_replay {
-                    ("BUFFER ACTIVE", true)
+                let (rep_st, rep_active) = if replay_ready {
+                    ("READY TO CLIP", true)
+                } else if replay_warming {
+                    ("WARMING UP", true)
+                } else if waiting_for_game {
+                    ("WAITING FOR GAME", false)
                 } else {
                     ("OFF", false)
                 };
@@ -148,7 +301,7 @@ pub fn render_home(
                     ui,
                     theme,
                     IconKind::Timer,
-                    "Replay Buffer",
+                    "Instant Replay",
                     rep_st,
                     rep_active,
                     card_width,
@@ -161,22 +314,25 @@ pub fn render_home(
                     },
                 );
 
-                let (rec_st, rec_active) = if is_continuous {
-                    ("RECORDING", true)
+                let rec_dur_label = if session_recording {
+                    format!(
+                        "REC {}",
+                        crate::clip_index::format_duration(session_duration_secs as f64)
+                    )
                 } else {
-                    ("READY", false)
+                    "READY".to_string()
                 };
                 render_expressive_stat_card(
                     ui,
                     theme,
                     IconKind::RecordDot,
-                    "Continuous Rec",
-                    rec_st,
-                    rec_active,
+                    "Session Recording",
+                    &rec_dur_label,
+                    session_recording,
                     card_width,
                     || {
-                        if is_continuous {
-                            on_command(ipc::Command::Stop);
+                        if session_recording {
+                            on_command(ipc::Command::StopRecording);
                         } else {
                             on_command(ipc::Command::StartRecording);
                         }

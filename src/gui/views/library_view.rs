@@ -29,9 +29,63 @@ pub fn render_library(
     theme: &MonetTheme,
     ui: &mut egui::Ui,
 ) {
+    render_library_with_mode(
+        clips,
+        last_refresh,
+        save_path,
+        search_query,
+        selected_game_filter,
+        player_state,
+        theme,
+        ui,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_favorites(
+    clips: &mut Vec<ClipMetadata>,
+    last_refresh: &mut Instant,
+    save_path: &PathBuf,
+    search_query: &mut String,
+    selected_game_filter: &mut Option<String>,
+    player_state: &mut Option<PlayerState>,
+    theme: &MonetTheme,
+    ui: &mut egui::Ui,
+) {
+    render_library_with_mode(
+        clips,
+        last_refresh,
+        save_path,
+        search_query,
+        selected_game_filter,
+        player_state,
+        theme,
+        ui,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_library_with_mode(
+    clips: &mut Vec<ClipMetadata>,
+    last_refresh: &mut Instant,
+    save_path: &PathBuf,
+    search_query: &mut String,
+    selected_game_filter: &mut Option<String>,
+    player_state: &mut Option<PlayerState>,
+    theme: &MonetTheme,
+    ui: &mut egui::Ui,
+    force_favorites: bool,
+) {
     refresh_clips(clips, last_refresh, save_path);
 
-    m3_page_header(ui, theme, "All Clips", "", |ui| {
+    let title = if force_favorites {
+        "Favorites"
+    } else {
+        "All Clips"
+    };
+    m3_page_header(ui, theme, title, "", |ui| {
         if m3_tonal_button(ui, theme, "Open Folder").clicked() {
             let _ = open::that(save_path);
         }
@@ -42,7 +96,11 @@ pub fn render_library(
     });
 
     let fav_id = egui::Id::NULL.with("fclip_library_favorites_only");
-    let mut favorites_only: bool = ui.data(|d| d.get_temp(fav_id)).unwrap_or(false);
+    let mut favorites_only: bool = if force_favorites {
+        true
+    } else {
+        ui.data(|d| d.get_temp(fav_id)).unwrap_or(false)
+    };
 
     let date_id = egui::Id::NULL.with("fclip_library_date_range");
     let mut date_range: DateRange = ui.data(|d| d.get_temp(date_id)).unwrap_or_default();
@@ -620,6 +678,260 @@ pub fn refresh_clips(
     if let Some((generation, list)) = index.poll(save_path, SEEN.load(Ordering::Relaxed)) {
         SEEN.store(generation, Ordering::Relaxed);
         *clips = list;
+    }
+}
+
+pub fn render_sessions(
+    save_path: &PathBuf,
+    search_query: &mut String,
+    selected_game_filter: &mut Option<String>,
+    player_state: &mut Option<PlayerState>,
+    theme: &MonetTheme,
+    ui: &mut egui::Ui,
+) {
+    use crate::capture_state::SessionLifecycle;
+    use crate::gui::components::chip::m3_badge;
+    use crate::session::SessionStore;
+
+    m3_page_header(ui, theme, "Gaming Sessions", "", |ui| {
+        if m3_tonal_button(ui, theme, "Open Folder").clicked() {
+            let _ = open::that(save_path);
+        }
+    });
+
+    let mut store = SessionStore::load(save_path);
+
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(260.0, 36.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                m3_search_input(ui, theme, search_query, "Search sessions...");
+            },
+        );
+        ui.add_space(12.0);
+        let mut games: Vec<String> = store.sessions.iter().map(|s| s.game.clone()).collect();
+        games.sort();
+        games.dedup();
+        let label = selected_game_filter
+            .clone()
+            .unwrap_or_else(|| "All games".to_string());
+        m3_dropdown(ui, theme, "fclip_sessions_game_box", label, 200.0, |ui| {
+            ui.selectable_value(selected_game_filter, None, "All games");
+            for g in &games {
+                ui.selectable_value(selected_game_filter, Some(g.clone()), g);
+            }
+        });
+    });
+
+    ui.add_space(14.0);
+
+    let q = search_query.trim().to_lowercase();
+    let mut indices: Vec<usize> = store
+        .sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            if let Some(gf) = selected_game_filter {
+                if &s.game != gf {
+                    return false;
+                }
+            }
+            if !q.is_empty() && !s.game.to_lowercase().contains(&q) {
+                return false;
+            }
+            true
+        })
+        .map(|(i, _)| i)
+        .collect();
+    indices.sort_by(|&a, &b| {
+        store.sessions[b]
+            .started_at
+            .cmp(&store.sessions[a].started_at)
+    });
+
+    if indices.is_empty() {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
+            ui.label(
+                RichText::new("No gaming sessions recorded yet")
+                    .size(16.0)
+                    .strong()
+                    .color(theme.on_surface),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Start a session recording or enable Auto-record sessions in Settings.",
+                )
+                .size(13.0)
+                .color(theme.on_surface_variant),
+            );
+        });
+        return;
+    }
+
+    let expanded_id = egui::Id::NULL.with("fclip_expanded_session_id");
+    let mut expanded: Option<String> = ui.data(|d| d.get_temp(expanded_id));
+    let mut open_path: Option<PathBuf> = None;
+    let mut delete_id: Option<String> = None;
+    let mut toggle_fav_id: Option<String> = None;
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            for idx in indices {
+                let s = &store.sessions[idx];
+                let sid = s.id.clone();
+                let is_expanded = expanded.as_deref() == Some(sid.as_str());
+                let dt: chrono::DateTime<chrono::Local> = s.started_at.into();
+                let date_str = dt.format("%b %d, %Y  %H:%M").to_string();
+                let dur_str = crate::clip_index::format_duration(s.duration_secs);
+                let size_str = s
+                    .recording_path
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| format!("{:.1} MB", m.len() as f64 / 1024.0 / 1024.0))
+                    .unwrap_or_else(|| "—".to_string());
+
+                m3_card(ui, theme, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&s.game)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(theme.on_surface),
+                                );
+                                ui.add_space(8.0);
+                                let (status_lbl, bg) = match s.status {
+                                    SessionLifecycle::Recording => {
+                                        ("RECORDING", theme.error_container)
+                                    }
+                                    SessionLifecycle::Completed => {
+                                        ("Completed", theme.primary_container)
+                                    }
+                                    SessionLifecycle::Failed => ("Failed", theme.error_container),
+                                    _ => (s.status.as_str(), theme.surface_container_high),
+                                };
+                                m3_badge(ui, theme, status_lbl, Some(bg));
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  •  {}  •  {}  •  {} clips  •  {} markers",
+                                    date_str,
+                                    dur_str,
+                                    size_str,
+                                    s.clip_paths.len(),
+                                    s.markers.len()
+                                ))
+                                .size(12.5)
+                                .color(theme.on_surface_variant),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if m3_danger_button(ui, theme, "Delete").clicked() {
+                                delete_id = Some(sid.clone());
+                            }
+                            if let Some(ref rec_path) = s.recording_path {
+                                if rec_path.is_file()
+                                    && m3_tonal_button(ui, theme, "Open Editor").clicked()
+                                {
+                                    open_path = Some(rec_path.clone());
+                                }
+                            }
+                            if m3_outlined_button(
+                                ui,
+                                theme,
+                                if is_expanded {
+                                    "Hide Details"
+                                } else {
+                                    "Highlights"
+                                },
+                            )
+                            .clicked()
+                            {
+                                expanded = if is_expanded { None } else { Some(sid.clone()) };
+                            }
+                            let star_lbl = if s.favorite { "★" } else { "☆" };
+                            if m3_outlined_button(ui, theme, star_lbl).clicked() {
+                                toggle_fav_id = Some(sid.clone());
+                            }
+                        });
+                    });
+
+                    if is_expanded {
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        if s.clip_paths.is_empty() && s.markers.is_empty() {
+                            ui.label(
+                                RichText::new("No clips or markers recorded in this session.")
+                                    .size(12.5)
+                                    .color(theme.on_surface_variant),
+                            );
+                        } else {
+                            for clip_p in &s.clip_paths {
+                                ui.horizontal(|ui| {
+                                    let cname = clip_p
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    ui.label(RichText::new(format!("Clip: {}", cname)).size(12.5));
+                                    if clip_p.is_file()
+                                        && m3_tonal_button(ui, theme, "Open").clicked()
+                                    {
+                                        open_path = Some(clip_p.clone());
+                                    }
+                                });
+                            }
+                            for m in &s.markers {
+                                let ts = crate::clip_index::format_duration(m.t_secs);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Marker at {}{}",
+                                        ts,
+                                        m.label
+                                            .as_deref()
+                                            .map(|l| format!(" — {}", l))
+                                            .unwrap_or_default()
+                                    ))
+                                    .size(12.0)
+                                    .color(theme.on_surface_variant),
+                                );
+                            }
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+
+    ui.data_mut(|d| d.insert_temp(expanded_id, expanded));
+
+    if let Some(fid) = toggle_fav_id {
+        store.toggle_favorite(&fid);
+        store.save(save_path);
+    }
+    if let Some(did) = delete_id {
+        // Deleting a session removes the session record and its session video,
+        // NEVER destroying independently saved clips!
+        if let Some(removed) = store.delete_session(&did) {
+            if let Some(rec_p) = removed.recording_path {
+                let _ = trash::delete(&rec_p);
+            }
+            store.save(save_path);
+        }
+    }
+    if let Some(p) = open_path {
+        if let Some(mut old) = player_state.take() {
+            old.stop();
+        }
+        *player_state = PlayerState::new(p);
     }
 }
 

@@ -52,7 +52,6 @@ pub fn render_player(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
 ) {
-    let mut close = false;
     let mut seek: Option<Duration> = None;
     let mut open_other = None;
 
@@ -65,45 +64,162 @@ pub fn render_player(
         seek = Some(state.trim_start);
     }
 
-    egui::ScrollArea::vertical()
-        .id_salt("trimmer_scroll")
-        .scroll_source(
-            egui::scroll_area::ScrollSource::MOUSE_WHEEL
-                | egui::scroll_area::ScrollSource::SCROLL_BAR,
-        )
-        .auto_shrink([false; 2])
-        .show(ui, |ui| {
-            close = header(ui, theme, state, save_path);
-            ui.add_space(10.0);
+    // TOP BAR
+    let close = header(ui, theme, state, save_path);
+    ui.add_space(6.0);
 
-            // Video keeps 16:9 up to a sensible height cap so the timeline stays visible.
-            let width = ui.available_width();
-            let max_h = (width * 9.0 / 16.0).clamp(260.0, 540.0);
-            let height = (ui.available_height() * 0.58).clamp(260.0, max_h);
-            video(ui, theme, state, Vec2::new(width, height));
-            ui.add_space(8.0);
-
-            if let Some(s) = transport(ui, theme, state) {
-                seek = Some(s);
+    // Editor 2.0 toolbar: Undo/Redo, Timeline Zoom, Fit, Snap, Clip-around-playhead, Inspector toggle
+    ui.horizontal(|ui| {
+        if m3_small_button(ui, theme, "Undo")
+            .on_hover_text("Ctrl+Z")
+            .clicked()
+        {
+            state.undo();
+        }
+        if m3_small_button(ui, theme, "Redo")
+            .on_hover_text("Ctrl+Shift+Z")
+            .clicked()
+        {
+            state.redo();
+        }
+        ui.separator();
+        if m3_small_button(ui, theme, "-")
+            .on_hover_text("Zoom out")
+            .clicked()
+        {
+            state.zoom_timeline_at(1.0 / 1.5, 0.5);
+        }
+        ui.label(
+            RichText::new(format!("{:.1}x", state.timeline_zoom))
+                .size(12.0)
+                .color(theme.on_surface_variant),
+        );
+        if m3_small_button(ui, theme, "+")
+            .on_hover_text("Zoom in (Ctrl+Wheel)")
+            .clicked()
+        {
+            state.zoom_timeline_at(1.5, 0.5);
+        }
+        if m3_small_button(ui, theme, "Fit").clicked() {
+            state.fit_timeline();
+        }
+        ui.separator();
+        let snap_lbl = if state.snap_enabled {
+            "Snap: ON"
+        } else {
+            "Snap: OFF"
+        };
+        if m3_small_button(ui, theme, snap_lbl).clicked() {
+            state.snap_enabled = !state.snap_enabled;
+        }
+        if m3_small_button(ui, theme, "Clip 30s here")
+            .on_hover_text("Select 30s ending at the playhead")
+            .clicked()
+        {
+            state.push_undo();
+            let end = state
+                .current_time
+                .max(Duration::from_millis(200))
+                .min(state.duration);
+            let start = end.saturating_sub(Duration::from_secs(30));
+            state.trim_start = start;
+            state.trim_end = end.max(start + Duration::from_millis(100));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let insp_lbl = if state.inspector_open {
+                "Hide Inspector"
+            } else {
+                "Inspector"
+            };
+            if m3_small_button(ui, theme, insp_lbl).clicked() {
+                state.inspector_open = !state.inspector_open;
             }
-            ui.add_space(4.0);
-            if let Some(s) = timeline::render_timeline(ui, theme, state) {
-                seek = Some(s);
-            }
-            if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
-                seek = Some(s);
-            }
-            ui.add_space(10.0);
-
-            if let Some(s) = selection(ui, theme, state) {
-                seek = Some(s);
-            }
-            ui.add_space(10.0);
-            card(ui, theme, |ui| {
-                open_other = export_panel::render_export_panel(ui, theme, state);
-            });
-            ui.add_space(16.0);
         });
+    });
+    ui.add_space(6.0);
+
+    // Reserve space at the bottom for the resizable timeline + transport + marker bar.
+    let bottom_reserve = (state.timeline_height + 108.0).min(ui.available_height() * 0.55);
+    let center_h = (ui.available_height() - bottom_reserve).max(180.0);
+    let inspector_w = if state.inspector_open && ui.available_width() > 780.0 {
+        360.0
+    } else {
+        0.0
+    };
+    let preview_w = (ui.available_width()
+        - if inspector_w > 0.0 {
+            inspector_w + 12.0
+        } else {
+            0.0
+        })
+    .max(240.0);
+
+    // CENTER: Video Preview + Collapsible Inspector
+    ui.allocate_ui(Vec2::new(ui.available_width(), center_h), |ui| {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(Vec2::new(preview_w, center_h), |ui| {
+                video(ui, theme, state, Vec2::new(preview_w, center_h));
+            });
+            if inspector_w > 0.0 {
+                ui.add_space(12.0);
+                ui.allocate_ui(Vec2::new(inspector_w, center_h), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("editor_inspector_scroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            if let Some(s) = selection(ui, theme, state) {
+                                seek = Some(s);
+                            }
+                            ui.add_space(8.0);
+                            card(ui, theme, |ui| {
+                                open_other = export_panel::render_export_panel(ui, theme, state);
+                            });
+                        });
+                });
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+    if let Some(s) = transport(ui, theme, state) {
+        seek = Some(s);
+    }
+
+    // Resizable timeline divider handle
+    let resize_rect = ui.allocate_space(Vec2::new(ui.available_width(), 6.0)).1;
+    let resize_resp = ui.interact(
+        resize_rect,
+        ui.scope_id().with("timeline_resize_handle"),
+        Sense::drag(),
+    );
+    if resize_resp.hovered() || resize_resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if resize_resp.dragged() {
+        state.timeline_height =
+            (state.timeline_height - resize_resp.drag_delta().y).clamp(64.0, 220.0);
+    }
+
+    // BOTTOM: Zoomable, scrollable timeline + marker bar
+    if let Some(s) = timeline::render_timeline(ui, theme, state) {
+        seek = Some(s);
+    }
+    if state.timeline_zoom > 1.0 {
+        let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Pan")
+                    .size(11.0)
+                    .color(theme.on_surface_variant),
+            );
+            ui.add(
+                egui::Slider::new(&mut state.timeline_scroll, 0.0..=max_scroll).show_value(false),
+            );
+        });
+    }
+    if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
+        seek = Some(s);
+    }
 
     if let Some(target) = seek {
         state.request_seek(target);
@@ -133,14 +249,25 @@ pub(super) fn handle_keys(ui: &egui::Ui, state: &mut PlayerState, seek: &mut Opt
         |s: &PlayerState, secs: u64| s.current_time.saturating_sub(Duration::from_secs(secs));
     let fwd =
         |s: &PlayerState, secs: u64| (s.current_time + Duration::from_secs(secs)).min(s.duration);
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+    if ctrl && pressed(Key::Z) {
+        if shift {
+            state.redo();
+        } else {
+            state.undo();
+        }
+        return;
+    }
     if pressed(Key::Space) || pressed(Key::K) {
         state.toggle_play();
     }
     if pressed(Key::ArrowLeft) {
-        *seek = Some(back(state, 5));
+        let step = if shift { 15 } else { 5 };
+        *seek = Some(back(state, step));
     }
     if pressed(Key::ArrowRight) {
-        *seek = Some(fwd(state, 5));
+        let step = if shift { 15 } else { 5 };
+        *seek = Some(fwd(state, step));
     }
     if pressed(Key::J) {
         *seek = Some(back(state, 10));
@@ -178,11 +305,13 @@ pub(super) fn handle_keys(ui: &egui::Ui, state: &mut PlayerState, seek: &mut Opt
         *seek = Some((state.current_time + frame).min(state.duration));
     }
     if pressed(Key::I) || pressed(Key::OpenBracket) {
+        state.push_undo();
         state.trim_start = state
             .current_time
             .min(state.trim_end.saturating_sub(Duration::from_millis(100)));
     }
     if pressed(Key::O) || pressed(Key::CloseBracket) {
+        state.push_undo();
         state.trim_end = state
             .current_time
             .max(state.trim_start + Duration::from_millis(100))
@@ -201,8 +330,12 @@ pub(super) fn handle_keys(ui: &egui::Ui, state: &mut PlayerState, seek: &mut Opt
     if pressed(Key::F) {
         state.fullscreen = !state.fullscreen;
     }
-    if pressed(Key::Escape) && state.fullscreen {
-        state.fullscreen = false;
+    if pressed(Key::Escape) {
+        if state.active_drag.is_some() {
+            state.active_drag = None;
+        } else if state.fullscreen {
+            state.fullscreen = false;
+        }
     }
     if pressed(Key::Delete) || pressed(Key::Backspace) {
         if let Some(idx) = state.export.selected {

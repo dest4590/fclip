@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::hotkeys::{HotkeyEvent, HotkeyManager};
-use crate::recorder::{Recorder, RecordingMode};
+use crate::recorder::Recorder;
 use crate::{ipc, tray};
 use std::io::Write;
 use std::path::PathBuf;
@@ -37,11 +37,12 @@ pub fn handle_hotkey(recorder: &Arc<Mutex<Recorder>>, event: HotkeyEvent) {
             }
         },
         HotkeyEvent::ToggleRecord => {
-            if rec.current_mode() == RecordingMode::Continuous {
-                let _ = rec.stop();
-                let _ = rec.start_replay();
-            } else {
-                let _ = rec.start_recording();
+            if rec.is_session_recording() {
+                if let Err(e) = rec.stop_session_recording() {
+                    crate::utils::send_notification("fclip", &e.to_string(), "dialog-warning");
+                }
+            } else if let Err(e) = rec.start_recording() {
+                crate::utils::send_notification("fclip", &e.to_string(), "dialog-warning");
             }
         }
     }
@@ -142,6 +143,12 @@ pub fn run_daemon() -> anyhow::Result<()> {
     crate::recorder::cleanup_orphan();
 
     let config = Config::load()?;
+    {
+        let mut store = crate::session::SessionStore::load(&config.save_path);
+        if store.recover_stale_sessions() > 0 {
+            store.save(&config.save_path);
+        }
+    }
     let recorder = Arc::new(Mutex::new(Recorder::new(config.clone())));
 
     let denoiser: Arc<Mutex<Option<crate::denoise::Denoiser>>> = Arc::new(Mutex::new(None));

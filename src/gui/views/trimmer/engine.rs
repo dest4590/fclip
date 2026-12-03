@@ -182,6 +182,20 @@ pub enum TimelineDragTarget {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EditSnapshot {
+    pub trim_start: f64,
+    pub trim_end: f64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EditDraft {
+    pub trim_start: f64,
+    pub trim_end: f64,
+    pub current_time: f64,
+    pub timeline_zoom: f32,
+}
+
 pub struct VideoFrame {
     pub pts: f64,
     pub image: ColorImage,
@@ -251,6 +265,13 @@ pub struct PlayerState {
     pub last_audio_mix: Option<crate::export::AudioMix>,
     pub sound_overlays_dirty: bool,
     pub sound_overlays_dirty_since: Option<Instant>,
+    pub timeline_zoom: f32,
+    pub timeline_scroll: f32,
+    pub snap_enabled: bool,
+    pub timeline_height: f32,
+    pub inspector_open: bool,
+    pub undo_stack: Vec<EditSnapshot>,
+    pub redo_stack: Vec<EditSnapshot>,
 }
 
 pub fn format_file_size(bytes: u64) -> String {
@@ -451,10 +472,120 @@ impl PlayerState {
             last_audio_mix: Some(crate::export::AudioMix::default()),
             sound_overlays_dirty: false,
             sound_overlays_dirty_since: None,
+            timeline_zoom: 1.0,
+            timeline_scroll: 0.0,
+            snap_enabled: true,
+            timeline_height: 88.0,
+            inspector_open: true,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
-
-        state.seek_to(Duration::ZERO);
+        state.load_draft();
+        let initial_seek = state.current_time;
+        state.seek_to(initial_seek);
         Some(state)
+    }
+
+    pub fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            trim_start: self.trim_start.as_secs_f64(),
+            trim_end: self.trim_end.as_secs_f64(),
+        }
+    }
+
+    pub fn push_undo(&mut self) {
+        let snap = self.snapshot();
+        if self.undo_stack.last().copied() != Some(snap) {
+            self.undo_stack.push(snap);
+            if self.undo_stack.len() > 64 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.snapshot());
+        self.trim_start =
+            Duration::from_secs_f64(prev.trim_start.clamp(0.0, self.duration.as_secs_f64()));
+        self.trim_end =
+            Duration::from_secs_f64(prev.trim_end.clamp(0.0, self.duration.as_secs_f64()));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.snapshot());
+        self.trim_start =
+            Duration::from_secs_f64(next.trim_start.clamp(0.0, self.duration.as_secs_f64()));
+        self.trim_end =
+            Duration::from_secs_f64(next.trim_end.clamp(0.0, self.duration.as_secs_f64()));
+        true
+    }
+
+    pub fn draft_path(&self) -> Option<PathBuf> {
+        let parent = self.video_path.parent()?;
+        let name = self.video_path.file_name()?.to_string_lossy();
+        Some(crate::clip_index::thumb_dir(parent).join(format!("{}.draft.json", name)))
+    }
+
+    pub fn save_draft(&self) {
+        let Some(path) = self.draft_path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let draft = EditDraft {
+            trim_start: self.trim_start.as_secs_f64(),
+            trim_end: self.trim_end.as_secs_f64(),
+            current_time: self.current_time.as_secs_f64(),
+            timeline_zoom: self.timeline_zoom,
+        };
+        if let Ok(json) = serde_json::to_vec(&draft) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn load_draft(&mut self) {
+        let Some(path) = self.draft_path() else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(draft) = serde_json::from_slice::<EditDraft>(&bytes) else {
+            return;
+        };
+        let dur = self.duration.as_secs_f64().max(0.1);
+        let start = draft.trim_start.clamp(0.0, dur - 0.1);
+        let end = draft.trim_end.clamp(start + 0.1, dur);
+        self.trim_start = Duration::from_secs_f64(start);
+        self.trim_end = Duration::from_secs_f64(end);
+        self.current_time = Duration::from_secs_f64(draft.current_time.clamp(0.0, dur));
+        self.timeline_zoom = draft.timeline_zoom.clamp(1.0, 64.0);
+    }
+
+    pub fn fit_timeline(&mut self) {
+        self.timeline_zoom = 1.0;
+        self.timeline_scroll = 0.0;
+    }
+
+    /// Cursor-centered timeline zoom: keeps the normalized time under `cursor_frac` stationary.
+    pub fn zoom_timeline_at(&mut self, factor: f32, cursor_frac: f32) {
+        let old_zoom = self.timeline_zoom.max(1.0);
+        let new_zoom = (old_zoom * factor).clamp(1.0, 64.0);
+        let cursor_frac = cursor_frac.clamp(0.0, 1.0);
+        let time_frac_at_cursor = self.timeline_scroll + cursor_frac / old_zoom;
+        let max_scroll = (1.0 - 1.0 / new_zoom).max(0.0);
+        self.timeline_zoom = new_zoom;
+        self.timeline_scroll =
+            (time_frac_at_cursor - cursor_frac / new_zoom).clamp(0.0, max_scroll);
     }
 
     pub fn set_audio_volume(&self, vol: f32) {
@@ -488,6 +619,7 @@ impl PlayerState {
     }
 
     pub fn stop(&mut self) {
+        self.save_draft();
         self.is_playing = false;
         if let Some(mpv) = &self.mpv {
             mpv.pause();
