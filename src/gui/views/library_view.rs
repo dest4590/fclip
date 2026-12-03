@@ -914,8 +914,9 @@ pub fn render_sessions(
     ui.data_mut(|d| d.insert_temp(expanded_id, expanded));
 
     if let Some(fid) = toggle_fav_id {
-        store.toggle_favorite(&fid);
-        store.save(save_path);
+        if let Err(e) = SessionStore::toggle_favorite_tx(save_path, &fid) {
+            eprintln!("fclip: failed to toggle favorite for {fid}: {e}");
+        }
     }
     if let Some(did) = delete_id {
         // Deleting a session removes the session record and its session video,
@@ -924,7 +925,9 @@ pub fn render_sessions(
             if let Some(rec_p) = removed.recording_path {
                 let _ = trash::delete(&rec_p);
             }
-            store.save(save_path);
+            if let Err(e) = SessionStore::delete_session_tx(save_path, &did) {
+                eprintln!("fclip: failed to delete session {did}: {e}");
+            }
         }
     }
     if let Some(p) = open_path {

@@ -166,9 +166,6 @@ impl FclipApp {
 
         egui_extras::install_image_loaders(&cc.egui_ctx);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        if config.check_updates {
-            crate::update::check_for_updates();
-        }
 
         let palette_kind = MonetPaletteKind::from_config_name(&config.theme_palette);
         let theme = MonetTheme::from_kind(palette_kind);
@@ -343,10 +340,7 @@ impl eframe::App for FclipApp {
 
         let previous_tab = self.state.active_tab;
 
-        let replay_hk_str = crate::gui::views::hotkey_view::format_hotkey(
-            self.config.hotkey_replay,
-            self.config.hotkey_replay_mod,
-        );
+        let replay_hk_str = crate::gui::views::hotkey_view::effective_replay_hotkey(&self.config);
 
         // Fullscreen viewing: only the video, and the window follows the player's state.
         let fullscreen = self.player_state.as_ref().is_some_and(|p| p.fullscreen);

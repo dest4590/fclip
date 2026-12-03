@@ -190,10 +190,28 @@ pub struct EditSnapshot {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EditDraft {
+    #[serde(default = "default_draft_version")]
+    pub version: u32,
     pub trim_start: f64,
     pub trim_end: f64,
     pub current_time: f64,
     pub timeline_zoom: f32,
+    #[serde(default)]
+    pub timeline_scroll_offset: f32,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub crop: Option<[f32; 4]>,
+}
+
+fn default_draft_version() -> u32 {
+    2
+}
+
+fn default_volume() -> f32 {
+    1.0
 }
 
 pub struct VideoFrame {
@@ -252,6 +270,7 @@ pub struct PlayerState {
     pub trim_end: Duration,
     pub export: ExportPanel,
     pub filmstrip: Filmstrip,
+    pub waveform: super::timeline::AudioWaveform,
     /// Moments marked with the marker hotkey (s from the start).
     pub markers: Vec<crate::markers::Mark>,
     pub active_drag: Option<TimelineDragTarget>,
@@ -462,6 +481,7 @@ impl PlayerState {
             trim_end: duration,
             export,
             filmstrip: Filmstrip::start(&path_for_strip, duration.as_secs_f64()),
+            waveform: super::timeline::AudioWaveform::start(&path_for_strip),
             markers: crate::markers::load_for(&path_for_strip),
             active_drag: None,
             fullscreen: false,
@@ -476,7 +496,7 @@ impl PlayerState {
             timeline_scroll: 0.0,
             snap_enabled: true,
             timeline_height: 88.0,
-            inspector_open: true,
+            inspector_open: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         };
@@ -542,13 +562,21 @@ impl PlayerState {
             let _ = std::fs::create_dir_all(dir);
         }
         let draft = EditDraft {
+            version: 2,
             trim_start: self.trim_start.as_secs_f64(),
             trim_end: self.trim_end.as_secs_f64(),
             current_time: self.current_time.as_secs_f64(),
             timeline_zoom: self.timeline_zoom,
+            timeline_scroll_offset: self.timeline_scroll,
+            volume: self.volume,
+            muted: self.muted,
+            crop: None,
         };
         if let Ok(json) = serde_json::to_vec(&draft) {
-            let _ = std::fs::write(path, json);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -568,7 +596,8 @@ impl PlayerState {
         self.trim_start = Duration::from_secs_f64(start);
         self.trim_end = Duration::from_secs_f64(end);
         self.current_time = Duration::from_secs_f64(draft.current_time.clamp(0.0, dur));
-        self.timeline_zoom = draft.timeline_zoom.clamp(1.0, 64.0);
+        self.timeline_zoom = draft.timeline_zoom.clamp(1.0, 4096.0);
+        self.timeline_scroll = draft.timeline_scroll_offset.max(0.0);
     }
 
     pub fn fit_timeline(&mut self) {
@@ -579,7 +608,7 @@ impl PlayerState {
     /// Cursor-centered timeline zoom: keeps the normalized time under `cursor_frac` stationary.
     pub fn zoom_timeline_at(&mut self, factor: f32, cursor_frac: f32) {
         let old_zoom = self.timeline_zoom.max(1.0);
-        let new_zoom = (old_zoom * factor).clamp(1.0, 64.0);
+        let new_zoom = (old_zoom * factor).clamp(1.0, 4096.0);
         let cursor_frac = cursor_frac.clamp(0.0, 1.0);
         let time_frac_at_cursor = self.timeline_scroll + cursor_frac / old_zoom;
         let max_scroll = (1.0 - 1.0 / new_zoom).max(0.0);
@@ -630,7 +659,7 @@ impl PlayerState {
         }
     }
 
-    fn live_time(&self) -> Duration {
+    pub(super) fn live_time(&self) -> Duration {
         if self.is_playing && !self.awaiting_first_frame {
             (self.clock_base + self.clock_origin.elapsed()).min(self.duration)
         } else {

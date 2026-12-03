@@ -4,10 +4,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct GsrCapabilities {
@@ -195,6 +195,8 @@ impl CaptureBackend for LiveGsrBackend {
 /// Deterministic mock backend for testing unified capture, simultaneous recording + clipping,
 /// and failure/timeout paths without requiring a GPU or display server.
 #[cfg(test)]
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
 #[derive(Default)]
 pub struct MockCaptureBackend {
     pub dir: PathBuf,
@@ -231,7 +233,22 @@ impl CaptureBackend for MockCaptureBackend {
         let n = self.replay_calls.fetch_add(1, Ordering::SeqCst) + 1;
         let secs = seconds.unwrap_or(30);
         let path = self.dir.join(format!("Replay_mock_{n}_{secs}s.mp4"));
-        std::fs::write(&path, format!("mock-replay-{n}-{secs}").as_bytes())?;
+        let _ = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=1",
+                "-c:v",
+                "libx264",
+                "-t",
+                "1",
+            ])
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
         if let Ok(mut list) = self.saved_files.lock() {
             list.push(path.clone());
         }

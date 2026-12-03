@@ -26,7 +26,6 @@ use crate::gui::components::text_field::{m3_text_field, TextFieldOpts};
 use crate::gui::theme::{M3Shapes, M3Typography, MonetPaletteKind, MonetTheme};
 use crate::gui::views::capture_settings_view as capture;
 use crate::gui::views::hotkey_view::format_hotkey;
-use crate::update::{check_for_updates, get_update_state, UpdateStatus};
 
 #[derive(Clone, Copy)]
 pub struct SettingsHardwareContext<'a> {
@@ -1560,58 +1559,7 @@ fn render_updates_tab(ui: &mut egui::Ui, theme: &MonetTheme, config: &mut Config
                 theme,
                 "Current Release",
                 &format!("Installed build: v{}", env!("CARGO_PKG_VERSION")),
-                |ui| {
-                    ui.horizontal(|ui| {
-                        if m3_outlined_button(ui, theme, "Check Now").clicked() {
-                            check_for_updates();
-                        }
-
-                        ui.add_space(8.0);
-
-                        let st_opt = get_update_state().lock().ok().map(|g| (*g).clone());
-                        if let Some(st) = st_opt {
-                            match st {
-                                UpdateStatus::Idle => {
-                                    ui.label(RichText::new("Idle").size(12.0).color(theme.outline));
-                                }
-                                UpdateStatus::Checking => {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("Checking...")
-                                            .size(12.0)
-                                            .color(theme.primary),
-                                    );
-                                }
-                                UpdateStatus::UpToDate => {
-                                    m3_badge(ui, theme, "Up to date", Some(theme.success));
-                                }
-                                UpdateStatus::Available { version, url } => {
-                                    m3_badge(
-                                        ui,
-                                        theme,
-                                        &format!("v{} Available", version),
-                                        Some(theme.error),
-                                    );
-                                    if ui
-                                        .button(
-                                            RichText::new("Download")
-                                                .size(11.0)
-                                                .color(theme.primary),
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = open::that(url);
-                                    }
-                                }
-                                UpdateStatus::Error(e) => {
-                                    ui.label(
-                                        RichText::new(e.as_str()).size(11.0).color(theme.outline),
-                                    );
-                                }
-                            }
-                        }
-                    });
-                },
+                |_| {},
             );
         },
     );

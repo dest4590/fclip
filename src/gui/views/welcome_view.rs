@@ -15,7 +15,7 @@ use crate::gui::components::motion::{ease_out, m3_switch_labeled, MEDIUM};
 use crate::gui::components::segmented::segmented;
 use crate::gui::theme::{M3Shapes, MonetTheme};
 use crate::gui::views::capture_settings_view::preset_picker;
-use crate::gui::views::hotkey_view::format_hotkey;
+use crate::gui::views::hotkey_view::{effective_replay_hotkey, format_hotkey};
 use crate::hardware::gpu::GpuDevice;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,11 +256,7 @@ fn hotkey_step(ui: &mut egui::Ui, theme: &MonetTheme, config: &mut Config) {
                     .size(13.5)
                     .color(theme.on_surface),
             );
-            m3_keycap(
-                ui,
-                theme,
-                &format_hotkey(config.hotkey_replay, config.hotkey_replay_mod),
-            );
+            m3_keycap(ui, theme, &effective_replay_hotkey(config));
             ui.end_row();
             ui.label(
                 RichText::new("Start / stop recording")
@@ -314,7 +310,7 @@ fn done_step(ui: &mut egui::Ui, theme: &MonetTheme, config: &mut Config) {
         "All set!",
         "fclip runs in the background and starts with your computer.",
     );
-    let key = format_hotkey(config.hotkey_replay, config.hotkey_replay_mod);
+    let key = effective_replay_hotkey(config);
     let (r, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 70.0), egui::Sense::hover());
     ui.painter()

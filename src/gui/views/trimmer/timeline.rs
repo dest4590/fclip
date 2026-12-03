@@ -17,6 +17,187 @@ use crate::gui::components::icon::{draw_vector_icon, IconKind};
 use crate::gui::components::motion::{ease_out, lerp_color, FAST};
 use crate::gui::theme::MonetTheme;
 
+pub const WAVEFORM_BUCKETS: usize = 512;
+
+/// Background-extracted, cached audio waveform peaks for a video.
+pub struct AudioWaveform {
+    peaks: Arc<Mutex<Vec<f32>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for AudioWaveform {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl AudioWaveform {
+    pub fn start(video: &Path) -> Self {
+        let peaks = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_peaks = peaks.clone();
+        let cancel_flag = cancel.clone();
+        let video = video.to_path_buf();
+
+        std::thread::Builder::new()
+            .name("fclip-waveform".into())
+            .spawn(move || {
+                use std::io::Read;
+                let Some(cache_file) = waveform_cache_file(&video) else {
+                    return;
+                };
+                if let Ok(bytes) = std::fs::read(&cache_file) {
+                    if bytes.len() == WAVEFORM_BUCKETS * 4 {
+                        let loaded: Vec<f32> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect();
+                        if let Ok(mut guard) = out_peaks.lock() {
+                            *guard = loaded;
+                        }
+                        return;
+                    }
+                }
+
+                let Ok(mut child) = std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&video)
+                    .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                else {
+                    return;
+                };
+
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+
+                // Stream stdout in bounded chunks so multi-hour recordings never OOM.
+                let mut raw_peaks = Vec::with_capacity(4096);
+                let mut buf = [0u8; 32768];
+                let mut leftover = [0u8; 4];
+                let mut leftover_len = 0usize;
+                let mut chunk_max = 0.0_f32;
+                let mut chunk_samples = 0usize;
+                const SAMPLES_PER_SUBBUCKET: usize = 256;
+
+                loop {
+                    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    let Ok(n) = stdout.read(&mut buf) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    let mut i = 0;
+                    if leftover_len > 0 {
+                        while leftover_len < 4 && i < n {
+                            leftover[leftover_len] = buf[i];
+                            leftover_len += 1;
+                            i += 1;
+                        }
+                        if leftover_len == 4 {
+                            let s = f32::from_le_bytes(leftover).abs();
+                            if s.is_finite() && s > chunk_max {
+                                chunk_max = s;
+                            }
+                            chunk_samples += 1;
+                            if chunk_samples >= SAMPLES_PER_SUBBUCKET {
+                                raw_peaks.push(chunk_max);
+                                chunk_max = 0.0;
+                                chunk_samples = 0;
+                            }
+                            leftover_len = 0;
+                        }
+                    }
+                    while i + 4 <= n {
+                        let s =
+                            f32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]).abs();
+                        if s.is_finite() && s > chunk_max {
+                            chunk_max = s;
+                        }
+                        chunk_samples += 1;
+                        if chunk_samples >= SAMPLES_PER_SUBBUCKET {
+                            raw_peaks.push(chunk_max);
+                            chunk_max = 0.0;
+                            chunk_samples = 0;
+                        }
+                        i += 4;
+                    }
+                    while i < n {
+                        leftover[leftover_len] = buf[i];
+                        leftover_len += 1;
+                        i += 1;
+                    }
+                }
+                if chunk_samples > 0 {
+                    raw_peaks.push(chunk_max);
+                }
+
+                let status = child.wait();
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+                    || !status.map(|s| s.success()).unwrap_or(false)
+                    || raw_peaks.is_empty()
+                {
+                    return;
+                }
+
+                let mut buckets = Vec::with_capacity(WAVEFORM_BUCKETS);
+                let mut max_peak = 0.001_f32;
+                for b in 0..WAVEFORM_BUCKETS {
+                    let start = (b * raw_peaks.len()) / WAVEFORM_BUCKETS;
+                    let end = (((b + 1) * raw_peaks.len()) / WAVEFORM_BUCKETS).max(start + 1);
+                    let peak = raw_peaks[start..end.min(raw_peaks.len())]
+                        .iter()
+                        .copied()
+                        .fold(0.0_f32, f32::max);
+                    if peak > max_peak {
+                        max_peak = peak;
+                    }
+                    buckets.push(peak);
+                }
+                for p in &mut buckets {
+                    *p = (*p / max_peak).clamp(0.0, 1.0);
+                }
+
+                if let Some(parent) = cache_file.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut raw = Vec::with_capacity(buckets.len() * 4);
+                for &p in &buckets {
+                    raw.extend_from_slice(&p.to_le_bytes());
+                }
+                let _ = std::fs::write(&cache_file, raw);
+
+                if let Ok(mut guard) = out_peaks.lock() {
+                    *guard = buckets;
+                }
+            })
+            .ok();
+
+        Self { peaks, cancel }
+    }
+
+    pub fn peaks(&self) -> Vec<f32> {
+        self.peaks.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn waveform_cache_file(video: &Path) -> Option<PathBuf> {
+    Some(cache_dir(video).with_extension("peaks"))
+}
+
 pub const FRAMES: usize = 24;
 
 /// What a mark on the timeline stands for.
@@ -321,7 +502,7 @@ pub fn render_timeline(
     state: &mut PlayerState,
 ) -> Option<Duration> {
     let mut seek = None;
-    let width = ui.available_width();
+    let width = ui.available_width().min(ui.clip_rect().width()).max(200.0);
     let strip_h = state.timeline_height.clamp(64.0, 220.0);
     let ruler_h = 18.0;
 
@@ -353,24 +534,16 @@ pub fn render_timeline(
     );
 
     let dur = state.duration.as_secs_f32().max(0.1);
-    // Handle cursor-centered zoom (Ctrl+Wheel or scroll wheel over timeline) and horizontal pan.
+    // Handle cursor-centered zoom (scroll wheel over timeline).
     if resp.hovered() {
-        let (scroll_delta, ctrl) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl));
-        if ctrl && scroll_delta.y.abs() > 0.1 {
-            let factor = if scroll_delta.y > 0.0 {
-                1.18
-            } else {
-                1.0 / 1.18
-            };
+        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+        if scroll_delta.y.abs() > 1.0 {
+            let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.85, 1.15);
             let cursor_frac = ui
                 .input(|i| i.pointer.hover_pos())
                 .map(|p| ((p.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0))
                 .unwrap_or(0.5);
             state.zoom_timeline_at(factor, cursor_frac);
-        } else if scroll_delta.x.abs() > 0.1 && state.timeline_zoom > 1.0 {
-            let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
-            let step = -scroll_delta.x / (strip.width().max(1.0) * state.timeline_zoom);
-            state.timeline_scroll = (state.timeline_scroll + step).clamp(0.0, max_scroll);
         }
     }
 
@@ -423,7 +596,8 @@ pub fn render_timeline(
     let tiles = ((strip.width() / (strip.height() * aspect)).ceil() as usize).max(1);
     let tile_w = strip.width() / tiles as f32;
     for i in 0..tiles {
-        let index = ((i as f32 + 0.5) / tiles as f32 * FRAMES as f32) as usize;
+        let t_tile = view_start + ((i as f32 + 0.5) / tiles as f32) * view_span;
+        let index = ((t_tile / dur) * FRAMES as f32).clamp(0.0, (FRAMES - 1) as f32) as usize;
         if let Some(Some(path)) = frames.get(index.min(FRAMES - 1)) {
             let tile = Rect::from_min_size(
                 strip.min + Vec2::new(i as f32 * tile_w, 0.0),
@@ -438,6 +612,41 @@ pub fn render_timeline(
             egui::Image::new(format!("file://{}", path.display()))
                 .uv(uv)
                 .paint_at(ui, tile);
+        }
+    }
+
+    // Real audio waveform overlay along the bottom of the filmstrip (viewport-aware).
+    let peaks = state.waveform.peaks();
+    if !peaks.is_empty() {
+        let wave_h = (strip.height() * 0.42).max(12.0);
+        let wave_bottom = strip.bottom() - 2.0;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(strip.left(), wave_bottom - wave_h - 2.0),
+                Pos2::new(strip.right(), strip.bottom()),
+            ),
+            0.0,
+            Color32::from_black_alpha(95),
+        );
+        let bars = peaks.len();
+        let start_idx = ((view_start / dur) * bars as f32).floor().max(0.0) as usize;
+        let end_idx = (((view_end / dur) * bars as f32).ceil() as usize).min(bars);
+        let visible_bars = end_idx.saturating_sub(start_idx).max(1);
+        let bar_w = (strip.width() / visible_bars as f32).max(1.5);
+        let wave_color = theme.primary.linear_multiply(0.88);
+        for (idx, &peak) in peaks[start_idx..end_idx].iter().enumerate() {
+            let bucket = start_idx + idx;
+            let t_bucket = (bucket as f32 / bars as f32) * dur;
+            let x = x_of(t_bucket);
+            if x < strip.left() - bar_w || x > strip.right() {
+                continue;
+            }
+            let h = (peak * wave_h).max(1.5);
+            let bar_rect = Rect::from_min_max(
+                Pos2::new(x.max(strip.left()), wave_bottom - h),
+                Pos2::new((x + bar_w * 0.85).min(strip.right()), wave_bottom),
+            );
+            painter.rect_filled(bar_rect, 1.0, wave_color);
         }
     }
 

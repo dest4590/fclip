@@ -32,6 +32,7 @@ arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 egui_extras = { version = "0.37.0", features = ["all_loaders"] }
 nnnoiseless = { version = "0.5.2", default-features = false }
 owo-colors = "4.4.2"
+rusqlite = { version = "0.34.0", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "6.5.0"

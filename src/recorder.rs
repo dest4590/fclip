@@ -578,16 +578,31 @@ mod linux {
                 crate::tracks::save(base_save_path, &final_path, &tracks);
             }
         }
+        // Validate that the final clip file exists and is valid media before confirming success.
+        match crate::session::validate_media_file(&final_path) {
+            crate::session::MediaIntegrity::Valid { .. } => {}
+            crate::session::MediaIntegrity::Empty => {
+                let msg = format!("Saved clip is empty or missing: {}", final_path.display());
+                if let Ok(mut err) = shared.last_clip_error.lock() {
+                    *err = Some(msg);
+                }
+                return;
+            }
+            crate::session::MediaIntegrity::Corrupted(reason) => {
+                let msg = format!("Saved clip failed media validation: {reason}");
+                if let Ok(mut err) = shared.last_clip_error.lock() {
+                    *err = Some(msg);
+                }
+                return;
+            }
+        }
+
         generate_thumbnail(base_save_path, &final_path);
 
         // Associate clip with the active session if one was running when requested.
         if let Some(sid) = &job.request.session_id {
-            let mut store = SessionStore::load(base_save_path);
-            if let Some(sess) = store.get_mut(sid) {
-                if !sess.clip_paths.contains(&final_path) {
-                    sess.clip_paths.push(final_path.clone());
-                    store.save(base_save_path);
-                }
+            if let Err(e) = SessionStore::attach_clip(base_save_path, sid, &final_path) {
+                eprintln!("fclip: failed to attach clip to session {sid}: {e}");
             }
         }
 
@@ -682,6 +697,25 @@ mod linux {
                 crate::tracks::save(base_save_path, &final_path, &tracks);
             }
         }
+        // Validate that the final clip file exists and is valid media before confirming success.
+        match crate::session::validate_media_file(&final_path) {
+            crate::session::MediaIntegrity::Valid { .. } => {}
+            crate::session::MediaIntegrity::Empty => {
+                let msg = format!("Saved clip is empty or missing: {}", final_path.display());
+                if let Ok(mut err) = shared.last_clip_error.lock() {
+                    *err = Some(msg);
+                }
+                return;
+            }
+            crate::session::MediaIntegrity::Corrupted(reason) => {
+                let msg = format!("Saved clip failed media validation: {reason}");
+                if let Ok(mut err) = shared.last_clip_error.lock() {
+                    *err = Some(msg);
+                }
+                return;
+            }
+        }
+
         generate_thumbnail(base_save_path, &final_path);
         if let Ok(mut last) = shared.last_saved.lock() {
             *last = Some(final_path.to_string_lossy().to_string());
@@ -2468,7 +2502,22 @@ mod linux {
             std::fs::create_dir_all(&dir).unwrap();
             let save = |game: Option<&str>, label: Option<&str>| {
                 let file = dir.join("Replay_2026-11-25_00-12-01.mp4");
-                std::fs::write(&file, b"clip").unwrap();
+                let _ = std::process::Command::new("ffmpeg")
+                    .args([
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=64x64:d=1",
+                        "-c:v",
+                        "libx264",
+                        "-t",
+                        "1",
+                    ])
+                    .arg(&file)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
                 let shared = Shared::default();
                 *shared.pending_game.lock().unwrap() = game.map(String::from);
                 *shared.pending_label.lock().unwrap() = label.map(String::from);

@@ -65,7 +65,13 @@ pub fn render_player(
     }
 
     // TOP BAR
-    let close = header(ui, theme, state, save_path);
+    let mut close = header(ui, theme, state, save_path);
+    if !state.fullscreen
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(Key::Escape))
+    {
+        close = true;
+    }
     ui.add_space(6.0);
 
     // Editor 2.0 toolbar: Undo/Redo, Timeline Zoom, Fit, Snap, Clip-around-playhead, Inspector toggle
@@ -125,34 +131,15 @@ pub fn render_player(
             state.trim_start = start;
             state.trim_end = end.max(start + Duration::from_millis(100));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let insp_lbl = if state.inspector_open {
-                "Hide Inspector"
-            } else {
-                "Inspector"
-            };
-            if m3_small_button(ui, theme, insp_lbl).clicked() {
-                state.inspector_open = !state.inspector_open;
-            }
-        });
     });
     ui.add_space(6.0);
 
-    // Reserve space at the bottom for the resizable timeline + transport + marker bar.
-    let bottom_reserve = (state.timeline_height + 108.0).min(ui.available_height() * 0.55);
+    // Reserve space at the bottom for the resizable timeline + transport + marker bar + clip bar.
+    let bottom_reserve = (state.timeline_height + 152.0).min(ui.available_height() * 0.58);
     let center_h = (ui.available_height() - bottom_reserve).max(180.0);
-    let inspector_w = if state.inspector_open && ui.available_width() > 780.0 {
-        360.0
-    } else {
-        0.0
-    };
-    let preview_w = (ui.available_width()
-        - if inspector_w > 0.0 {
-            inspector_w + 12.0
-        } else {
-            0.0
-        })
-    .max(240.0);
+    let avail_w = ui.available_width();
+    let inspector_w = 0.0;
+    let preview_w = avail_w.max(240.0);
 
     // CENTER: Video Preview + Collapsible Inspector
     ui.allocate_ui(Vec2::new(ui.available_width(), center_h), |ui| {
@@ -219,6 +206,76 @@ pub fn render_player(
     }
     if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
         seek = Some(s);
+    }
+
+    // Bottom centered clip action bar (Medal-style)
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let total_w = ui.available_width();
+        let bar_w = 480.0_f32.min(total_w);
+        ui.add_space(((total_w - bar_w) * 0.5).max(0.0));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if m3_small_button(ui, theme, "Set In (I)").clicked() {
+            let pos = state.live_time();
+            if pos < state.trim_end {
+                state.trim_start = pos;
+            }
+        }
+        if m3_small_button(ui, theme, "Set Out (O)").clicked() {
+            let pos = state.live_time();
+            if pos > state.trim_start {
+                state.trim_end = pos;
+            }
+        }
+        if m3_small_button(ui, theme, "Last 15s").clicked() {
+            let end = state.duration;
+            state.trim_end = end;
+            state.trim_start = end.saturating_sub(Duration::from_secs(15));
+        }
+        if m3_small_button(ui, theme, "Last 30s").clicked() {
+            let end = state.duration;
+            state.trim_end = end;
+            state.trim_start = end.saturating_sub(Duration::from_secs(30));
+        }
+        if m3_small_button(ui, theme, "Reset").clicked() {
+            state.trim_start = Duration::ZERO;
+            state.trim_end = state.duration;
+        }
+        let sel_secs = state
+            .trim_end
+            .saturating_sub(state.trim_start)
+            .as_secs_f32();
+        ui.label(
+            RichText::new(format!("{sel_secs:.1}s"))
+                .size(12.0)
+                .color(theme.on_surface_variant),
+        );
+        let save_btn = egui::Button::new(
+            RichText::new("Save Clip")
+                .size(12.5)
+                .strong()
+                .color(theme.on_primary),
+        )
+        .fill(theme.primary)
+        .corner_radius(6.0)
+        .min_size(Vec2::new(88.0, 26.0));
+        if ui.add(save_btn).clicked() {
+            state.inspector_open = true;
+        }
+    });
+    if state.inspector_open {
+        let mut open = true;
+        egui::Window::new("Save Clip")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(360.0)
+            .show(ui.ctx(), |ui| {
+                export_panel::render_export_panel(ui, theme, state);
+            });
+        if !open {
+            state.inspector_open = false;
+        }
     }
 
     if let Some(target) = seek {

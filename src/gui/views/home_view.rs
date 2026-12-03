@@ -15,12 +15,11 @@ use crate::gui::components::icon::{draw_vector_icon, m3_vector_icon, IconKind};
 use crate::gui::components::motion::{ease_out, hover_t, lerp_color, live_pill, FAST};
 use crate::gui::state::NavigationTab;
 use crate::gui::theme::{M3Shapes, MonetTheme};
-use crate::gui::views::hotkey_view::format_hotkey;
+use crate::gui::views::hotkey_view::effective_replay_hotkey;
 use crate::gui::views::library_view::{refresh_clips, ClipMetadata};
 use crate::gui::views::player_view::PlayerState;
 use crate::hardware::gpu::GpuDevice;
 use crate::ipc;
-use crate::update::{get_update_state, UpdateStatus};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_home(
@@ -55,7 +54,7 @@ pub fn render_home(
     let session_duration_secs = status.map(|s| s.session_duration_secs).unwrap_or(0);
     let pending_clips = status.map(|s| s.pending_clip_requests).unwrap_or(0);
 
-    let hotkey_str = format_hotkey(config.hotkey_replay, config.hotkey_replay_mod);
+    let hotkey_str = effective_replay_hotkey(config);
 
     egui::ScrollArea::vertical()
         .scroll_source(egui::scroll_area::ScrollSource {
@@ -64,51 +63,6 @@ pub fn render_home(
         })
         .auto_shrink([false; 2])
         .show(ui, |ui| {
-            let update_banner = {
-                get_update_state().lock().ok().and_then(|g| match &*g {
-                    UpdateStatus::Available { version, url } => {
-                        Some((version.clone(), url.clone()))
-                    }
-                    _ => None,
-                })
-            };
-            if let Some((version, url)) = update_banner {
-                egui::Frame::NONE
-                    .fill(theme.primary_container)
-                    .corner_radius(M3Shapes::MEDIUM)
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            m3_vector_icon(ui, IconKind::Update, 15.0, theme.on_primary_container);
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({})",
-                                    "A new version of fclip is available", version
-                                ))
-                                .size(13.0)
-                                .strong()
-                                .color(theme.on_primary_container),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if m3_small_button_colored(
-                                        ui,
-                                        theme,
-                                        "View Release ->",
-                                        theme.primary,
-                                    )
-                                    .clicked()
-                                    {
-                                        let _ = open::that(url);
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(10.0);
-            }
 
             if let Some(st) = status {
                 if !st.is_installed {

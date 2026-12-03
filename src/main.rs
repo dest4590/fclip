@@ -33,7 +33,6 @@ mod session;
 mod sound;
 pub mod tracks;
 mod tray;
-pub mod update;
 mod utils;
 
 fn main() -> anyhow::Result<()> {
