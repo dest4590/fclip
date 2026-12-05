@@ -1639,7 +1639,7 @@ mod linux {
             Ok(())
         }
 
-        fn finalize_active_session(&mut self, notify: bool) -> Result<()> {
+        fn finalize_active_session(&mut self, _notify: bool) -> Result<()> {
             if self.session_state != SessionLifecycle::Recording {
                 return Ok(());
             }
@@ -1739,15 +1739,15 @@ mod linux {
                             *last = Some(moved_bg.to_string_lossy().to_string());
                         }
                         shared.save_counter.fetch_add(1, Ordering::SeqCst);
-                        if notify {
-                            notify_async(
-                                "fclip - Session Saved",
-                                &format!(
-                                    "Saved session: {}",
-                                    moved_bg.file_name().unwrap_or_default().to_string_lossy()
-                                ),
-                            );
-                        }
+                        // if notify {
+                        //     notify_async(
+                        //         "fclip - Session Saved",
+                        //         &format!(
+                        //             "Saved session: {}",
+                        //             moved_bg.file_name().unwrap_or_default().to_string_lossy()
+                        //         ),
+                        //     );
+                        // }
                     });
                     self.session_state = SessionLifecycle::Completed;
                     Ok(())
