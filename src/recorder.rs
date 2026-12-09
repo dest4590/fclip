@@ -68,6 +68,10 @@ mod linux {
         pending_clip_requests: AtomicU64,
         /// Most recent clip request error.
         last_clip_error: Mutex<Option<String>>,
+        /// Files already claimed by a finalizer. GSR reports a saved file on stdout
+        /// while the IPC/session path may finalize the same file concurrently;
+        /// whoever claims it first owns it, the other must back off silently.
+        handled_files: Mutex<std::collections::HashSet<PathBuf>>,
         /// Active session ID + monotonic start for associating saved clips & markers.
         active_session_id: Mutex<Option<String>>,
         active_session_markers: Mutex<Vec<SessionMarker>>,
@@ -522,9 +526,29 @@ mod linux {
         tx
     }
 
+    /// Returns true if this caller is the first to claim `path` for finalization.
+    /// Losers must return without touching the file or reporting an error:
+    /// e.g. the session-recording path (`-ro` into active_sessions/) renames the
+    /// file to <Game>/<Game>_Session_*.mp4, after which the stdout handler would
+    /// otherwise validate the now-missing staging path and falsely report
+    /// "Saved clip is empty or missing" for a clip that did save fine.
+    fn claim_file(shared: &Shared, path: &Path) -> bool {
+        match shared.handled_files.lock() {
+            Ok(mut set) => set.insert(path.to_path_buf()),
+            Err(_) => true,
+        }
+    }
+
     fn finalize_clip_request(shared: &Shared, job: &mut ClipJob, raw_path: PathBuf) {
         let saved_at = job.request.requested_at;
         let base_save_path = &job.base_save_path;
+        // Same race as handle_saved_replay: if the stdout handler (or the session
+        // path, for staging files) already claimed this file, don't re-process or
+        // report it missing after the winner renamed it.
+        if !claim_file(shared, &raw_path) {
+            job.request.status = ClipRequestStatus::Completed;
+            return;
+        }
         if job.use_exact_seconds && job.request.requested_duration > 0 {
             trim_to_last(&raw_path, job.request.requested_duration);
         }
@@ -637,6 +661,14 @@ mod linux {
 
     /// Called from the stdout reader thread when legacy signal-only gpu-screen-recorder reports a saved replay.
     fn handle_saved_replay(shared: &Shared, base_save_path: &Path, saved: PathBuf) {
+        // Session files under active_sessions/ are owned by finalize_active_session
+        // (renamed to <Game>_Session_*.mp4 there); never treat them as replay clips.
+        if saved.starts_with(sessions_staging_dir(base_save_path)) {
+            return;
+        }
+        if !claim_file(shared, &saved) {
+            return;
+        }
         // The clip ends now; the steps below take a moment.
         let saved_at = SystemTime::now();
         let notify = shared.notify.load(Ordering::Relaxed);
@@ -1672,6 +1704,9 @@ mod linux {
 
             match raw_path {
                 Ok(raw) => {
+                    // Claim it so the stdout handler doesn't also finalize (and then
+                    // fail validation on) the staging path once we rename it away.
+                    let _ = claim_file(&self.shared, &raw);
                     let game_name = sess
                         .as_ref()
                         .map(|s| s.game.clone())
