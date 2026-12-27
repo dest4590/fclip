@@ -81,7 +81,6 @@ pub fn render_nav_rail(
                 (NavigationTab::Sessions, IconKind::Video, "Sessions", None),
                 (NavigationTab::Favorites, IconKind::Star, "Favorites", None),
                 (NavigationTab::Settings, IconKind::Gear, "Settings", None),
-                (NavigationTab::About, IconKind::Info, "About", None),
             ];
 
             // The selection pill is painted into a reserved slot behind the rows so it can

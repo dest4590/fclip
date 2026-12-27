@@ -10,7 +10,6 @@ use crate::gui::components::chip::m3_keycap;
 use crate::gui::components::dropdown::m3_dropdown;
 use crate::gui::components::icon::{draw_vector_icon, IconKind};
 use crate::gui::components::input::m3_duration_slider_input;
-use crate::gui::components::logo::draw_fclip_logo;
 use crate::gui::components::motion::{ease_out, m3_switch_labeled, MEDIUM};
 use crate::gui::components::segmented::segmented;
 use crate::gui::theme::{M3Shapes, MonetTheme};

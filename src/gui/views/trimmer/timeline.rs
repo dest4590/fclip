@@ -482,16 +482,29 @@ pub fn render_timeline(
     );
 
     let dur = state.duration.as_secs_f32().max(0.1);
-    // Handle cursor-centered zoom (scroll wheel over timeline).
+    // Vertical wheel pans the visible range; Ctrl+wheel zooms around the pointer.
     if resp.hovered() {
-        let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-        if scroll_delta.y.abs() > 1.0 && ui.input(|i| i.modifiers.ctrl) {
-            let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.85, 1.15);
+        let (delta, ctrl, zoom_factor) =
+            ui.input(|i| (i.smooth_scroll_delta, i.modifiers.ctrl, i.zoom_delta()));
+        if ctrl && (zoom_factor - 1.0).abs() > f32::EPSILON {
             let cursor_frac = ui
                 .input(|i| i.pointer.hover_pos())
                 .map(|p| ((p.x - strip.left()) / strip.width().max(1.0)).clamp(0.0, 1.0))
                 .unwrap_or(0.5);
-            state.zoom_timeline_at(factor, cursor_frac);
+            state.zoom_timeline_at(zoom_factor.clamp(0.8, 1.25), cursor_frac);
+        } else if !ctrl && delta != Vec2::ZERO {
+            if state.timeline_zoom > 1.0 {
+                let movement = if delta.x.abs() > 0.1 {
+                    delta.x
+                } else {
+                    delta.y
+                };
+                let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
+                state.timeline_scroll = (state.timeline_scroll
+                    - movement / strip.width().max(1.0) / state.timeline_zoom)
+                    .clamp(0.0, max_scroll);
+            }
+            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         }
     }
 
@@ -553,27 +566,30 @@ pub fn render_timeline(
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     let aspect = (state.orig_width as f32 / state.orig_height.max(1) as f32).clamp(0.5, 3.0);
-    let tiles = (film.width() / (film.height() * aspect)).ceil().max(1.0) as usize;
-    let tile_w = film.width() / tiles as f32;
-    for i in 0..tiles {
-        let t = view_start + (i as f32 + 0.5) / tiles as f32 * view_span;
+    let tile_w = (film.height() * aspect).max(1.0);
+    let first_tile = ((view_start / view_span * film.width()) / tile_w).floor() as i64;
+    let last_tile = (((view_start + view_span) / view_span * film.width()) / tile_w).ceil() as i64;
+    let film_painter = painter.with_clip_rect(film);
+    for i in first_tile..last_tile {
+        let x = film.left() + i as f32 * tile_w - view_start / view_span * film.width();
+        let t = view_start + ((x - film.left() + tile_w * 0.5) / film.width()) * view_span;
         let index = ((t / dur * FRAMES as f32) as usize).min(FRAMES - 1);
-        let tile = Rect::from_min_size(
-            film.min + Vec2::new(i as f32 * tile_w, 0.0),
-            Vec2::new(tile_w, film.height()),
-        );
+        let tile = Rect::from_min_size(Pos2::new(x, film.top()), Vec2::new(tile_w, film.height()));
         if let Some(Some(path)) = frames.get(index) {
             let ratio = tile.width() / tile.height() / aspect;
             let uv = Rect::from_center_size(
                 Pos2::new(0.5, 0.5),
                 Vec2::new(ratio.min(1.0), ratio.recip().min(1.0)),
             );
-            egui::Image::new(format!("file://{}", path.display()))
-                .uv(uv)
-                .paint_at(ui, tile);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(film), |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(film));
+                egui::Image::new(format!("file://{}", path.display()))
+                    .uv(uv)
+                    .paint_at(ui, tile);
+            });
         }
         if i > 0 {
-            painter.vline(
+            film_painter.vline(
                 tile.left(),
                 film.y_range(),
                 Stroke::new(1.0, Color32::from_black_alpha(75)),
@@ -635,7 +651,7 @@ pub fn render_timeline(
         );
     }
 
-    // Decide what a press grabs: the nearest handle within reach, otherwise the playhead.
+    // Drag the selected range, its handles, or the playhead. Clicking still seeks.
     let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
     let near = |x: f32| {
         let pos = if resp.drag_started() {
@@ -657,11 +673,17 @@ pub fn render_timeline(
             state.push_undo();
             TimelineDragTarget::MarkOut
         } else if resp.drag_started()
+            && press.is_some_and(|p| {
+                p.y >= strip.top() && (p.x - x_of(state.current_time.as_secs_f32())).abs() < 7.0
+            })
+        {
+            TimelineDragTarget::Playhead
+        } else if resp.drag_started()
             && press
                 .map(|p| {
                     p.x > x_in + 12.0
                         && p.x < x_out - 12.0
-                        && p.y >= trim_top
+                        && p.y >= strip.top()
                         && p.y <= strip.bottom()
                 })
                 .unwrap_or(false)
@@ -681,7 +703,12 @@ pub fn render_timeline(
     if let (Some(target), Some(p)) = (state.active_drag, pointer) {
         if resp.dragged() || resp.clicked() || resp.drag_stopped() {
             let mut t = secs_of(p.x);
-            if state.snap_enabled && !matches!(target, TimelineDragTarget::Playhead) {
+            if state.snap_enabled
+                && matches!(
+                    target,
+                    TimelineDragTarget::MarkIn | TimelineDragTarget::MarkOut
+                )
+            {
                 let mut snap_candidates: Vec<f32> = all_marks(state)
                     .into_iter()
                     .map(|(m, _)| m as f32)
@@ -721,7 +748,23 @@ pub fn render_timeline(
                 } => {
                     let delta = t - anchor_secs;
                     let len = orig_end - orig_start;
-                    let new_start = (orig_start + delta).clamp(0.0, (dur - len).max(0.0));
+                    let mut new_start = (orig_start + delta).clamp(0.0, (dur - len).max(0.0));
+                    if state.snap_enabled {
+                        let candidates = all_marks(state)
+                            .into_iter()
+                            .map(|(m, _)| m as f32)
+                            .chain(std::iter::once(state.current_time.as_secs_f32()));
+                        for candidate in candidates {
+                            if (x_of(candidate) - x_of(new_start)).abs() < 8.0 {
+                                new_start = candidate.clamp(0.0, (dur - len).max(0.0));
+                                break;
+                            }
+                            if (x_of(candidate) - x_of(new_start + len)).abs() < 8.0 {
+                                new_start = (candidate - len).clamp(0.0, (dur - len).max(0.0));
+                                break;
+                            }
+                        }
+                    }
                     state.trim_start = Duration::from_secs_f32(new_start);
                     state.trim_end = Duration::from_secs_f32((new_start + len).min(dur));
                 }
@@ -734,6 +777,19 @@ pub fn render_timeline(
 
     let x_in = x_of(state.trim_start.as_secs_f32());
     let x_out = x_of(state.trim_end.as_secs_f32());
+    if matches!(
+        state.active_drag,
+        Some(TimelineDragTarget::Selection { .. })
+    ) || (state.active_drag.is_none()
+        && pointer.is_some_and(|p| {
+            strip.contains(p)
+                && p.x > x_in + 12.0
+                && p.x < x_out - 12.0
+                && (p.x - x_of(state.current_time.as_secs_f32())).abs() >= 7.0
+        }))
+    {
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
+    }
 
     // Selection frame.
     let sel = Rect::from_min_max(
@@ -747,12 +803,15 @@ pub fn render_timeline(
             0.0,
             theme.primary.gamma_multiply(0.5),
         );
-        painter.rect_stroke(
-            sel,
-            CornerRadius::same(6),
-            Stroke::new(2.5_f32, theme.primary),
-            egui::StrokeKind::Middle,
-        );
+        let selection_stroke = Stroke::new(2.0, theme.primary);
+        painter.hline(sel.x_range(), strip.top(), selection_stroke);
+        painter.hline(sel.x_range(), strip.bottom(), selection_stroke);
+        if (strip.left()..=strip.right()).contains(&x_in) {
+            painter.vline(x_in, strip.y_range(), selection_stroke);
+        }
+        if (strip.left()..=strip.right()).contains(&x_out) {
+            painter.vline(x_out, strip.y_range(), selection_stroke);
+        }
     }
 
     // Handles grow a bit when hovered or dragged.

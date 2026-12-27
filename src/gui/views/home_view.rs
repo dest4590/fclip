@@ -1,6 +1,5 @@
 use crate::gui::components::button::{m3_danger_button, m3_small_button, m3_small_button_colored};
 use crate::gui::components::confirm::{request_delete, request_delete_many};
-use crate::gui::components::logo::draw_fclip_logo;
 use crate::gui::components::thumb::clip_thumbnail;
 use eframe::egui::{self, Align2, FontId, Margin, Rect, RichText, Stroke, Vec2};
 use std::collections::HashSet;
@@ -174,26 +173,7 @@ pub fn render_home(
                                     );
                                 }
                                 if pending_clips > 0 {
-                                    m3_badge(
-                                        ui,
-                                        theme,
-                                        "SAVING CLIP...",
-                                        Some(theme.primary_container),
-                                    );
-                                } else if replay_ready {
-                                    m3_badge(
-                                        ui,
-                                        theme,
-                                        &format!("REPLAY READY ({}s)", config.replay_seconds),
-                                        Some(theme.surface_container_high),
-                                    );
-                                } else if replay_warming {
-                                    m3_badge(
-                                        ui,
-                                        theme,
-                                        "WARMING UP",
-                                        Some(theme.surface_container_high),
-                                    );
+                                    m3_badge(ui, theme, "Saving clip", Some(theme.primary_container));
                                 }
                             });
                             ui.add_space(2.0);
@@ -243,11 +223,11 @@ pub fn render_home(
                 ui.spacing_mut().item_spacing.x = card_spacing;
 
                 let (rep_st, rep_active) = if replay_ready {
-                    ("READY TO CLIP", true)
+                    ("Ready", true)
                 } else if replay_warming {
-                    ("WARMING UP", true)
+                    ("Warming up", true)
                 } else if waiting_for_game {
-                    ("WAITING FOR GAME", false)
+                    ("Waiting for game", false)
                 } else {
                     ("OFF", false)
                 };
@@ -274,7 +254,7 @@ pub fn render_home(
                         crate::clip_index::format_duration(session_duration_secs as f64)
                     )
                 } else {
-                    "READY".to_string()
+                    "Stopped".to_string()
                 };
                 render_expressive_stat_card(
                     ui,
@@ -294,9 +274,9 @@ pub fn render_home(
                 );
 
                 let (mic_st, mic_active) = if *mic_enabled {
-                    ("ACTIVE", true)
+                    ("On", true)
                 } else {
-                    ("MUTED", false)
+                    ("Muted", false)
                 };
                 render_expressive_stat_card(
                     ui,
@@ -312,9 +292,9 @@ pub fn render_home(
                 );
 
                 let (aud_st, aud_active) = if *desktop_audio_enabled {
-                    ("ACTIVE", true)
+                    ("On", true)
                 } else {
-                    ("MUTED", false)
+                    ("Muted", false)
                 };
                 render_expressive_stat_card(
                     ui,
@@ -349,7 +329,7 @@ pub fn render_home(
                         .color(theme.on_surface),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if m3_small_button_colored(ui, theme, "View Library ->", theme.primary)
+                    if m3_small_button_colored(ui, theme, "View library", theme.primary)
                         .clicked()
                     {
                         *active_tab = NavigationTab::Library;

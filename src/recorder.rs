@@ -936,7 +936,6 @@ mod linux {
                 let d = Config::default();
                 c.theme_palette = d.theme_palette;
                 c.autostart = d.autostart;
-                c.check_updates = d.check_updates;
                 c.sidebar_width = d.sidebar_width;
                 c.hotkey_replay = d.hotkey_replay;
                 c.hotkey_replay_mod = d.hotkey_replay_mod;

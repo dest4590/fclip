@@ -7,7 +7,6 @@ pub enum NavigationTab {
     Sessions,
     Favorites,
     Settings,
-    About,
 }
 
 pub struct GuiState {

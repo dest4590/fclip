@@ -1,4 +1,3 @@
-pub mod about_view;
 pub mod capture_settings_view;
 pub mod clip_card;
 pub mod dual_gpu_view;
@@ -12,7 +11,6 @@ pub mod sync_view;
 pub mod trimmer;
 pub mod welcome_view;
 
-pub use about_view::*;
 pub use home_view::*;
 pub use hotkey_view::*;
 pub use library_view::*;

@@ -15,11 +15,10 @@ use super::components::motion::{ToastKind, Toasts};
 use super::components::{render_nav_rail, RAIL_COLLAPSED_WIDTH};
 use super::state::{GuiState, NavigationTab};
 use super::theme::{apply_theme, M3Shapes, MonetPaletteKind, MonetTheme};
-use super::views::about_view::render_about;
 use super::views::home_view::render_home;
 use super::views::library_view::{render_favorites, render_library, render_sessions, ClipMetadata};
-use super::views::trimmer::{render_fullscreen, render_player, PlayerState};
 use super::views::settings_view::{render_settings, SettingsHardwareContext};
+use super::views::trimmer::{render_fullscreen, render_player, PlayerState};
 
 /// ~144 frames a second at most.
 const MIN_FRAME_TIME: Duration = Duration::from_micros(6900);
@@ -512,9 +511,6 @@ impl eframe::App for FclipApp {
                                     dispatch_ipc(cmd);
                                 },
                             );
-                        }
-                        NavigationTab::About => {
-                            render_about(&self.theme, ui);
                         }
                     }
                 }

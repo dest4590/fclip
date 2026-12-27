@@ -101,7 +101,7 @@ pub fn render_player(
                 .color(theme.on_surface_variant),
         );
         if m3_small_button(ui, theme, "+")
-            .on_hover_text("Zoom in (Ctrl+Wheel)")
+            .on_hover_text("Zoom in (Ctrl+scroll)")
             .clicked()
         {
             state.zoom_timeline_at(1.5, 0.5);
@@ -134,58 +134,9 @@ pub fn render_player(
     });
     ui.add_space(6.0);
 
-    // BOTTOM: Transport + resizable timeline + marker bar + clip action bar.
-    // Using Panel::bottom().show guarantees the bottom controls never overflow out-of-bounds.
-    egui::Panel::bottom("trimmer_bottom_panel")
+    egui::Panel::bottom("trimmer_actions_panel")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
         .show(ui, |ui| {
-            if let Some(s) = transport(ui, theme, state) {
-                seek = Some(s);
-            }
-
-            // Resizable timeline divider handle
-            let resize_rect = ui.allocate_space(Vec2::new(ui.available_width(), 6.0)).1;
-            let resize_resp = ui.interact(
-                resize_rect,
-                ui.scope_id().with("timeline_resize_handle"),
-                Sense::drag(),
-            );
-            if resize_resp.hovered() || resize_resp.dragged() {
-                ui.painter().line_segment(
-                    [
-                        resize_rect.center() - Vec2::new(14.0, 0.0),
-                        resize_rect.center() + Vec2::new(14.0, 0.0),
-                    ],
-                    Stroke::new(2.0, theme.outline),
-                );
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            }
-            if resize_resp.dragged() {
-                state.timeline_height =
-                    (state.timeline_height - resize_resp.drag_delta().y).clamp(64.0, 220.0);
-            }
-
-            if let Some(s) = timeline::render_timeline(ui, theme, state) {
-                seek = Some(s);
-            }
-            if state.timeline_zoom > 1.0 {
-                let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Pan")
-                            .size(11.0)
-                            .color(theme.on_surface_variant),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut state.timeline_scroll, 0.0..=max_scroll)
-                            .show_value(false),
-                    );
-                });
-            }
-            if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
-                seek = Some(s);
-            }
-
             // Bottom centered clip action bar (Medal-style)
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -246,6 +197,55 @@ pub fn render_player(
                     state.inspector_open = true;
                 }
             });
+        });
+
+    // BOTTOM: Transport + resizable timeline + marker bar + clip action bar.
+    // Using Panel::bottom().show guarantees the bottom controls never overflow out-of-bounds.
+    egui::Panel::bottom("trimmer_bottom_panel")
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+        .show(ui, |ui| {
+            if let Some(s) = transport(ui, theme, state) {
+                seek = Some(s);
+            }
+
+            // Resizable timeline divider handle
+            let resize_rect = ui.allocate_space(Vec2::new(ui.available_width(), 6.0)).1;
+            let resize_resp = ui.interact(
+                resize_rect,
+                ui.scope_id().with("timeline_resize_handle"),
+                Sense::drag(),
+            );
+            if resize_resp.hovered() || resize_resp.dragged() {
+                ui.painter().line_segment(
+                    [
+                        resize_rect.center() - Vec2::new(14.0, 0.0),
+                        resize_rect.center() + Vec2::new(14.0, 0.0),
+                    ],
+                    Stroke::new(2.0, theme.outline),
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if resize_resp.dragged() {
+                state.timeline_height =
+                    (state.timeline_height - resize_resp.drag_delta().y).clamp(64.0, 220.0);
+            }
+
+            if let Some(s) = timeline::render_timeline(ui, theme, state) {
+                seek = Some(s);
+            }
+            if state.timeline_zoom > 1.0 {
+                let max_scroll = (1.0 - 1.0 / state.timeline_zoom).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut state.timeline_scroll, 0.0..=max_scroll)
+                            .show_value(false),
+                    )
+                    .on_hover_text("Scroll to move through the timeline. Ctrl+scroll to zoom.");
+                });
+            }
+            if let Some(s) = timeline::render_marker_bar(ui, theme, state) {
+                seek = Some(s);
+            }
         });
 
     // CENTER: Video Preview fills remaining space above the bottom panel.

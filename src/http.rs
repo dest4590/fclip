@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Web requests (update check, Discord, Steam art, share links) made by fclip itself,
+//! Web requests (Discord, Steam art, share links) made by fclip itself,
 //! so it doesn't need curl on the system.
 
 use std::fmt;

@@ -12,7 +12,6 @@ pub enum IconKind {
     Mic,
     Keyboard,
     Palette,
-    Update,
     Timer,
     RecordDot,
     Save,
@@ -279,30 +278,7 @@ pub fn draw_vector_icon(
                 color,
             );
         }
-        IconKind::Update => {
-            painter.circle_stroke(center, r * 0.85, stroke);
-            painter.line_segment(
-                [
-                    Pos2::new(center.x, center.y + r * 0.45),
-                    Pos2::new(center.x, center.y - r * 0.45),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x - r * 0.35, center.y - r * 0.1),
-                    Pos2::new(center.x, center.y - r * 0.45),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(center.x + r * 0.35, center.y - r * 0.1),
-                    Pos2::new(center.x, center.y - r * 0.45),
-                ],
-                stroke,
-            );
-        }
+
         IconKind::Timer => {
             painter.circle_stroke(Pos2::new(center.x, center.y + r * 0.08), r * 0.8, stroke);
             painter.line_segment(

@@ -110,7 +110,6 @@ pub fn render_settings(
         (IconKind::Keyboard, "Hotkeys"),
         (IconKind::Gear, "Services"),
         (IconKind::Palette, "Appearance"),
-        (IconKind::Update, "Updates"),
         (IconKind::Chip, "Advanced"),
     ];
 
@@ -253,11 +252,6 @@ pub fn render_settings(
                     render_appearance_tab(ui, theme, palette_kind);
                     ui.add_space(14.0);
                 }
-                if matches("updates version check") {
-                    any = true;
-                    render_updates_tab(ui, theme, config);
-                    ui.add_space(14.0);
-                }
                 if matches("advanced vaapi nvenc debug args") {
                     any = true;
                     render_advanced_tab(ui, theme, config, hardware);
@@ -318,7 +312,6 @@ pub fn render_settings(
                         ui.add_space(14.0);
                         render_appearance_tab(ui, theme, palette_kind);
                     }
-                    6 => render_updates_tab(ui, theme, config),
                     _ => render_advanced_tab(ui, theme, config, hardware),
                 }
             }
@@ -1449,16 +1442,11 @@ fn render_appearance_tab(
         ui,
         theme,
         Some(IconKind::Palette),
-        "Material You Monet Aesthetics",
-        Some("Harmonious color schemes generated using Material 3 color algorithms"),
+        "Appearance",
+        None,
         |ui| {
-            ui.label(M3Typography::title_medium(
-                "Color Palette Swatches",
-                theme.on_surface,
-            ));
-            ui.add_space(4.0);
             ui.label(M3Typography::body_medium(
-                "Choose your preferred dynamic Monet accent tone",
+                "Choose a theme",
                 theme.on_surface_variant,
             ));
             ui.add_space(12.0);
@@ -1530,37 +1518,6 @@ fn render_appearance_tab(
                         }
                     }
                 });
-        },
-    );
-}
-
-fn render_updates_tab(ui: &mut egui::Ui, theme: &MonetTheme, config: &mut Config) {
-    m3_section_card(
-        ui,
-        theme,
-        Some(IconKind::Update),
-        "Software Updates & Maintenance",
-        Some("GitHub release tracking and automatic version check"),
-        |ui| {
-            m3_setting_row(
-                ui,
-                theme,
-                "Check for Updates",
-                "Periodically check GitHub releases for new features and bugfixes",
-                |ui| {
-                    m3_switch(ui, theme, &mut config.check_updates);
-                },
-            );
-
-            ui.separator();
-
-            m3_setting_row(
-                ui,
-                theme,
-                "Current Release",
-                &format!("Installed build: v{}", env!("CARGO_PKG_VERSION")),
-                |_| {},
-            );
         },
     );
 }

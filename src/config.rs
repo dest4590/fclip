@@ -154,7 +154,6 @@ pub struct Config {
     pub video_codec: String,
     pub record_only_game: bool,
     pub autostart: bool,
-    pub check_updates: bool,
     /// Width of the sidebar while it is expanded.
     pub sidebar_width: f32,
     /// Hardware-accelerated GPU preview via libmpv in the trimmer.
@@ -483,7 +482,6 @@ impl Default for Config {
             video_codec: "auto".into(),
             record_only_game: false,
             autostart: true,
-            check_updates: true,
             sidebar_width: 260.0,
             mpv_preview: true,
         }
