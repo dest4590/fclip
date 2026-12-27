@@ -102,7 +102,7 @@ mod linux {
         next_clip_id: u64,
         active_session: Option<GameSession>,
         session_monotonic_start: Option<Instant>,
-        manual_stop_game: Option<String>,
+        auto_record_blocked_game: Option<String>,
         shared: Arc<Shared>,
         started_at: Instant,
         restarts: u32,
@@ -129,6 +129,7 @@ mod linux {
         /// An app without its own track started playing: restart the buffer once the next clip
         /// has been saved (the save counter passes this value), so nothing buffered is lost.
         restart_after_save: Option<u64>,
+        replay_restart_pending: bool,
         /// Shown instead of the picture while the player is out of the game (Games only mode).
         card: Option<crate::focus::Card>,
         /// How often in a row the game was seen on another monitor than the recorded one.
@@ -860,7 +861,7 @@ mod linux {
                 next_clip_id: 1,
                 active_session: None,
                 session_monotonic_start: None,
-                manual_stop_game: None,
+                auto_record_blocked_game: None,
                 shared,
                 started_at: Instant::now(),
                 restarts: 0,
@@ -881,6 +882,7 @@ mod linux {
                 last_memory_check: Instant::now(),
                 last_app_check: Instant::now(),
                 restart_after_save: None,
+                replay_restart_pending: false,
                 card: None,
                 moved_ticks: 0,
                 monitor_gone: None,
@@ -1040,9 +1042,11 @@ mod linux {
 
         /// Restarts the running replay buffer so new settings take effect.
         pub fn restart(&mut self) -> Result<()> {
-            if self.mode == RecordingMode::Continuous {
+            if self.is_session_recording() {
+                self.replay_restart_pending = self.mode == RecordingMode::Replay;
                 return Ok(());
             }
+            self.replay_restart_pending = false;
             if self.process.is_some() {
                 let desired = self.desired;
                 self.kill_process(Duration::from_secs(3));
@@ -1439,6 +1443,7 @@ mod linux {
             self.waiting_for_game = false;
             self.last_error = None;
             self.restart_after_save = None;
+            self.replay_restart_pending = false;
 
             let target_monitor = self.resolve_target_monitor();
             self.warnings = self.compute_warnings(&target_monitor);
@@ -1460,7 +1465,8 @@ mod linux {
                 crate::config::available_ram_mb(),
                 crate::config::total_ram_mb(),
             );
-            self.memory_fallback = on_disk && self.config.replay_storage != "disk";
+            self.memory_fallback =
+                on_disk && !self.is_session_recording() && self.config.replay_storage != "disk";
             if self.memory_fallback {
                 eprintln!(
                     "fclip: not enough free memory for a RAM replay buffer, keeping it on disk"
@@ -1512,7 +1518,7 @@ mod linux {
         }
 
         pub fn start_recording(&mut self) -> Result<()> {
-            self.manual_stop_game = None;
+            self.auto_record_blocked_game = None;
             if self.session_state == SessionLifecycle::Recording {
                 return Ok(());
             }
@@ -1657,8 +1663,10 @@ mod linux {
 
         /// Stops only the active full-session recording, leaving the replay buffer running.
         pub fn stop_session_recording(&mut self) -> Result<()> {
-            self.manual_stop_game = self.current_game.clone();
-            if self.session_state == SessionLifecycle::Recording {
+            self.auto_record_blocked_game = self.current_game.clone();
+            if self.mode != RecordingMode::Continuous
+                && self.session_state == SessionLifecycle::Recording
+            {
                 return self.finalize_active_session(true);
             }
             if self.mode == RecordingMode::Continuous {
@@ -1829,7 +1837,9 @@ mod linux {
 
         /// Stops whatever is running without changing what the user asked for.
         fn stop_process(&mut self) -> Result<()> {
-            if self.session_state == SessionLifecycle::Recording {
+            if self.mode == RecordingMode::Continuous {
+                self.session_state = SessionLifecycle::None;
+            } else if self.session_state == SessionLifecycle::Recording {
                 let _ = self.finalize_active_session(false);
             }
             let was = self.mode;
@@ -1971,6 +1981,11 @@ mod linux {
                     self.capture_state = CaptureLifecycle::Failed;
                     self.replay_state = ReplayLifecycle::Failed;
                     if self.session_state == SessionLifecycle::Recording {
+                        self.auto_record_blocked_game = self.current_game.clone();
+                        self.session_monotonic_start = None;
+                        if let Ok(mut id) = self.shared.active_session_id.lock() {
+                            *id = None;
+                        }
                         if let Some(mut sess) = self.active_session.take() {
                             sess.ended_at = Some(SystemTime::now());
                             sess.status = SessionLifecycle::Failed;
@@ -2006,6 +2021,10 @@ mod linux {
                         };
                     }
                 }
+            }
+
+            if self.replay_restart_pending && !self.is_session_recording() {
+                let _ = self.restart();
             }
 
             // Automatic app tracks: notice apps that started playing without a track of their own.
@@ -2044,7 +2063,9 @@ mod linux {
                 }
             }
             if let Some(at) = self.restart_after_save {
-                if self.shared.save_counter.load(Ordering::SeqCst) > at {
+                if !self.is_session_recording()
+                    && self.shared.save_counter.load(Ordering::SeqCst) > at
+                {
                     eprintln!("fclip: restarting the replay buffer to give newly heard apps their own track");
                     let _ = self.restart();
                 }
@@ -2082,6 +2103,7 @@ mod linux {
             // Recording a stand-in monitor: go back to the chosen one once it is on again.
             if self.mode == RecordingMode::Replay
                 && self.process.is_some()
+                && !self.is_session_recording()
                 && !self.follows_game()
                 && self.capture_target != self.config.monitor
                 && self.last_monitor_check.elapsed() >= Duration::from_secs(5)
@@ -2097,7 +2119,9 @@ mod linux {
         /// The recorded monitor was switched off or unplugged: gpu-screen-recorder keeps
         /// running without a picture, so another monitor is recorded until it is back.
         fn check_monitor_gone(&mut self) {
-            let watched = self.mode == RecordingMode::Replay && self.process.is_some();
+            let watched = self.mode == RecordingMode::Replay
+                && self.process.is_some()
+                && !self.is_session_recording();
             if !watched || crate::hardware::monitor::connector_connected(&self.capture_target) {
                 self.monitor_gone = None;
                 return;
@@ -2442,11 +2466,7 @@ mod linux {
 
             // Clear manual-stop suppression once the game exits or switches to another game.
             if changed {
-                if let Some(ref stopped) = self.manual_stop_game {
-                    if game.as_deref() != Some(stopped.as_str()) {
-                        self.manual_stop_game = None;
-                    }
-                }
+                self.auto_record_blocked_game = None;
             }
 
             // Switching between games while a session is recording: finalize the old session first.
@@ -2457,29 +2477,22 @@ mod linux {
                     }
                 } else if self.mode == RecordingMode::Continuous {
                     let _ = self.stop_process();
+                    if game.is_none() && self.config.is_game_mode() {
+                        self.enter_game_wait();
+                    } else {
+                        let _ = self.start_replay();
+                    }
                 }
             }
 
             if self.config.auto_record_sessions {
                 if let Some(ref g) = game {
-                    let manually_stopped = self.manual_stop_game.as_deref() == Some(g.as_str());
-                    if !self.is_session_recording() && !manually_stopped {
+                    let blocked = self.auto_record_blocked_game.as_deref() == Some(g.as_str());
+                    if !self.is_session_recording() && !blocked && self.next_restart.is_none() {
                         self.profile = self.config.profile_for(g);
                         let _ = self.start_recording();
                         return;
                     }
-                } else if self.is_session_recording() {
-                    if self.session_state == SessionLifecycle::Recording {
-                        let _ = self.finalize_active_session(true);
-                    } else {
-                        let _ = self.stop_process();
-                    }
-                    if self.config.is_game_mode() {
-                        self.enter_game_wait();
-                    } else if self.capture_state != CaptureLifecycle::Running {
-                        let _ = self.start_replay();
-                    }
-                    return;
                 }
             }
 
@@ -2503,7 +2516,11 @@ mod linux {
             }
 
             let profile = game.as_deref().and_then(|g| self.config.profile_for(g));
-            if changed && profile != self.profile && self.mode == RecordingMode::Replay {
+            if changed
+                && profile != self.profile
+                && self.mode == RecordingMode::Replay
+                && !self.is_session_recording()
+            {
                 // Different fps/bitrate for this game: restart the buffer with them.
                 self.profile = profile;
                 self.kill_process(Duration::from_secs(3));
@@ -2513,7 +2530,8 @@ mod linux {
             }
 
             // The game moved to another monitor, or was first focused after the buffer started.
-            let moved = self.mode == RecordingMode::Replay
+            let moved = !self.is_session_recording()
+                && self.mode == RecordingMode::Replay
                 && self.process.is_some()
                 && self
                     .game_monitor()
@@ -2825,6 +2843,12 @@ mod linux {
             rec.on_game_tick(Some("GameA".into()));
             assert!(rec.is_session_recording());
             assert_eq!(rec.active_session.as_ref().unwrap().game, "GameA");
+
+            let session_id = rec.active_session.as_ref().unwrap().id.clone();
+            rec.on_game_tick(None);
+            rec.on_game_tick(Some("GameA".into()));
+            assert_eq!(rec.active_session.as_ref().unwrap().id, session_id);
+            assert!(mock.recording_active.load(Ordering::SeqCst));
 
             // Manual stop while Game A is still open -> must NOT auto-restart on next tick.
             rec.stop_session_recording().unwrap();

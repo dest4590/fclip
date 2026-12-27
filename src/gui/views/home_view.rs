@@ -17,7 +17,7 @@ use crate::gui::state::NavigationTab;
 use crate::gui::theme::{M3Shapes, MonetTheme};
 use crate::gui::views::hotkey_view::effective_replay_hotkey;
 use crate::gui::views::library_view::{refresh_clips, ClipMetadata};
-use crate::gui::views::player_view::PlayerState;
+use crate::gui::views::trimmer::PlayerState;
 use crate::hardware::gpu::GpuDevice;
 use crate::ipc;
 

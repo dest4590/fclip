@@ -155,20 +155,6 @@ fn next_backend(current: &DecodeBackend, codec: Option<&str>) -> Option<DecodeBa
     }
 }
 
-/// The preferred VA-API render node for video decoding and filmstrip preview.
-pub(crate) fn preferred_vaapi_node() -> Option<String> {
-    {
-        for candidate in decode_candidates() {
-            if let DecodeBackend::Vaapi(node) = candidate {
-                if !is_backend_broken(&DecodeBackend::Vaapi(node.clone()), None) {
-                    return Some(node);
-                }
-            }
-        }
-        None
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum TimelineDragTarget {
     Playhead,
@@ -584,7 +570,9 @@ impl PlayerState {
         self.trim_end = Duration::from_secs_f64(end);
         self.current_time = Duration::from_secs_f64(draft.current_time.clamp(0.0, dur));
         self.timeline_zoom = draft.timeline_zoom.clamp(1.0, 4096.0);
-        self.timeline_scroll = draft.timeline_scroll_offset.max(0.0);
+        self.timeline_scroll = draft
+            .timeline_scroll_offset
+            .clamp(0.0, (1.0 - 1.0 / self.timeline_zoom).max(0.0));
     }
 
     pub fn fit_timeline(&mut self) {

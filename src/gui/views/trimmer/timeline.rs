@@ -1,7 +1,7 @@
 //! Trim timeline: a filmstrip of the clip with draggable In/Out handles and a playhead.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2,
+    self, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Vec2,
 };
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -313,40 +313,35 @@ pub fn render_marker_bar(
 }
 
 /// Builds ffmpeg arguments for extracting one filmstrip preview frame.
-pub fn build_filmstrip_args(
-    seek_seconds: f64,
-    video: &Path,
-    out: &Path,
-    vaapi_device: Option<&str>,
-    keyframes_only: bool,
-) -> Vec<String> {
-    let mut args = vec!["-nostdin".into(), "-loglevel".into(), "error".into()];
-    if let Some(device) = vaapi_device {
-        args.extend([
-            "-hwaccel".into(),
-            "vaapi".into(),
-            "-hwaccel_device".into(),
-            device.into(),
-        ]);
-    }
-    if keyframes_only {
-        args.extend(["-skip_frame".into(), "nokey".into()]);
-    }
-    args.extend([
-        "-threads".into(),
-        "2".into(),
-        "-ss".into(),
-        format!("{:.2}", seek_seconds),
-        "-i".into(),
-        video.to_string_lossy().to_string(),
-        "-frames:v".into(),
-        "1".into(),
-        "-vf".into(),
-        "scale=-2:120".into(),
-        "-y".into(),
-        out.to_string_lossy().to_string(),
-    ]);
-    args
+pub fn build_filmstrip_args(seek_seconds: f64, video: &Path, out: &Path) -> Vec<String> {
+    [
+        "-nostdin",
+        "-v",
+        "error",
+        "-threads",
+        "2",
+        "-ss",
+        &format!("{seek_seconds:.6}"),
+        "-i",
+        &video.to_string_lossy(),
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-filter_threads",
+        "1",
+        "-vf",
+        "scale=-2:120:out_range=full,format=yuvj420p",
+        "-threads",
+        "1",
+        "-update",
+        "1",
+        "-y",
+        &out.to_string_lossy(),
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Small preview frames along the clip, extracted in the background.
@@ -367,77 +362,26 @@ impl Filmstrip {
                     dir.display()
                 );
             }
-            let mut vaapi = super::engine::preferred_vaapi_node();
             for i in 0..FRAMES {
-                if !video.exists() {
+                if Arc::strong_count(&slots) == 1 || !video.exists() {
                     break;
                 }
-                let out = dir.join(format!("{:02}.jpg", i));
-                if !out.exists() {
+                let out = dir.join(format!("{i:02}.jpg"));
+                if !out.is_file() {
+                    static NEXT_TEMP: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let id = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let temp = dir.join(format!(".{}-{id}.jpg", std::process::id()));
                     let t = (i as f64 + 0.5) * duration / FRAMES as f64;
-                    let mut success = false;
-                    if let Some(node) = vaapi.as_deref() {
-                        let args = build_filmstrip_args(t, &video, &out, Some(node), true);
-                        let mut cmd = crate::utils::ffmpeg_cmd();
-                        cmd.args(&args)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::piped());
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::process::CommandExt;
-                            unsafe {
-                                cmd.pre_exec(|| {
-                                    libc::nice(10);
-                                    Ok(())
-                                });
-                            }
-                        }
-                        if let Ok(output) = cmd.output() {
-                            if output.status.success() && out.exists() {
-                                success = true;
-                            } else {
-                                vaapi = None;
-                            }
-                        } else {
-                            vaapi = None;
-                        }
+                    let status = crate::utils::ffmpeg_cmd()
+                        .args(build_filmstrip_args(t, &video, &temp))
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    if status.is_ok_and(|s| s.success()) {
+                        let _ = std::fs::rename(&temp, &out);
                     }
-                    if !success && !out.exists() {
-                        // Past the last keyframe a keyframes-only decode yields
-                        // nothing, so retry that frame with a full decode.
-                        for keyframes_only in [true, false] {
-                            let args = build_filmstrip_args(t, &video, &out, None, keyframes_only);
-                            let mut cmd = crate::utils::ffmpeg_cmd();
-                            cmd.args(&args)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::piped());
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::process::CommandExt;
-                                unsafe {
-                                    cmd.pre_exec(|| {
-                                        libc::nice(10);
-                                        Ok(())
-                                    });
-                                }
-                            }
-                            match cmd.output() {
-                                Ok(output) if output.status.success() && out.exists() => break,
-                                Ok(output) => {
-                                    let err = String::from_utf8_lossy(&output.stderr);
-                                    if !keyframes_only && !err.trim().is_empty() {
-                                        eprintln!("fclip: ffmpeg filmstrip frame {i} failed for {}: {err}", video.display());
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("fclip: failed to execute ffmpeg for filmstrip frame {i} ({}): {e}", video.display());
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    let _ = std::fs::remove_file(&temp);
                 }
                 if out.exists() {
                     if let Ok(mut f) = slots.lock() {
@@ -447,6 +391,10 @@ impl Filmstrip {
             }
         });
         Self { frames }
+    }
+
+    fn is_loading(&self) -> bool {
+        Arc::strong_count(&self.frames) > 1
     }
 
     pub fn frames(&self) -> Vec<Option<PathBuf>> {
@@ -465,9 +413,9 @@ fn cache_dir(video: &Path) -> PathBuf {
     let base = directories::BaseDirs::new()
         .map(|d| d.cache_dir().to_path_buf())
         .unwrap_or_else(std::env::temp_dir);
-    // v2: 24 frames at 120 px (older caches had 12 at 72 px).
+    // v3 uses accurately sought, full-range JPEGs.
     base.join("fclip")
-        .join("filmstrip-v2")
+        .join("filmstrip-v3")
         .join(format!("{:016x}", h.finish()))
 }
 
@@ -483,14 +431,14 @@ pub fn adaptive_tick_interval(view_span_secs: f32) -> f32 {
 /// Converts a timestamp in seconds to an X coordinate in `[strip.left(), strip.right()]`
 /// given `dur`, `zoom`, and `scroll` (0.0..=1.0).
 pub fn time_to_x(secs: f32, dur: f32, zoom: f32, scroll: f32, left: f32, width: f32) -> f32 {
-    let span = (dur / zoom.max(1.0)).max(0.05);
+    let span = (dur / zoom.max(1.0)).max(f32::EPSILON);
     let view_start = scroll * dur;
     left + ((secs - view_start) / span) * width
 }
 
 /// Converts an X coordinate in `strip` back to seconds in `[0.0, dur]`.
 pub fn x_to_time(x: f32, dur: f32, zoom: f32, scroll: f32, left: f32, width: f32) -> f32 {
-    let span = (dur / zoom.max(1.0)).max(0.05);
+    let span = (dur / zoom.max(1.0)).max(f32::EPSILON);
     let view_start = scroll * dur;
     (view_start + ((x - left) / width.max(1.0)) * span).clamp(0.0, dur)
 }
@@ -502,7 +450,7 @@ pub fn render_timeline(
     state: &mut PlayerState,
 ) -> Option<Duration> {
     let mut seek = None;
-    let width = ui.available_width().min(ui.clip_rect().width()).max(200.0);
+    let width = ui.available_width().min(ui.clip_rect().width()).max(24.0);
     let strip_h = state.timeline_height.clamp(64.0, 220.0);
     let ruler_h = 18.0;
 
@@ -516,7 +464,7 @@ pub fn render_timeline(
     };
 
     let (outer, _) = ui.allocate_exact_size(
-        Vec2::new(width, ruler_h + strip_h + 24.0 + lanes_total_h),
+        Vec2::new(width, ruler_h + strip_h + 12.0 + lanes_total_h),
         Sense::hover(),
     );
     let ruler_rect = Rect::from_min_size(
@@ -528,7 +476,7 @@ pub fn render_timeline(
         Vec2::new(width - 20.0, strip_h - 8.0),
     );
     let resp = ui.interact(
-        strip.expand2(Vec2::new(10.0, 6.0)),
+        strip.expand2(Vec2::new(10.0, 5.0)).union(ruler_rect),
         ui.scope_id().with("trim_timeline"),
         Sense::click_and_drag(),
     );
@@ -537,7 +485,7 @@ pub fn render_timeline(
     // Handle cursor-centered zoom (scroll wheel over timeline).
     if resp.hovered() {
         let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-        if scroll_delta.y.abs() > 1.0 {
+        if scroll_delta.y.abs() > 1.0 && ui.input(|i| i.modifiers.ctrl) {
             let factor = (1.0 + scroll_delta.y * 0.0025).clamp(0.85, 1.15);
             let cursor_frac = ui
                 .input(|i| i.pointer.hover_pos())
@@ -556,10 +504,11 @@ pub fn render_timeline(
     let view_span = dur / zoom;
     let view_start = scroll * dur;
     let view_end = (view_start + view_span).min(dur);
-    let tick_step = adaptive_tick_interval(view_span);
+    let tick_step = adaptive_tick_interval(view_span * (640.0 / strip.width()).max(1.0));
     let first_tick = (view_start / tick_step).floor() * tick_step;
     let ruler_painter = ui.painter();
     let mut t_tick = first_tick;
+    let mut next_label_x = ruler_rect.left();
     while t_tick <= view_end + 0.001 {
         if t_tick >= view_start - 0.001 {
             let tx = x_of(t_tick);
@@ -572,19 +521,27 @@ pub fn render_timeline(
                     Stroke::new(1.0, theme.outline_variant),
                 );
                 let label = format_time(Duration::from_secs_f32(t_tick.max(0.0)));
-                ruler_painter.text(
-                    Pos2::new(tx + 3.0, ruler_rect.top() + 2.0),
-                    Align2::LEFT_TOP,
-                    label,
-                    FontId::proportional(10.5),
-                    theme.on_surface_variant,
-                );
+                let font = FontId::proportional(10.5);
+                let galley = ruler_painter.layout_no_wrap(label, font, theme.on_surface_variant);
+                let label_x = (tx - galley.size().x / 2.0)
+                    .min(ruler_rect.right() - galley.size().x)
+                    .max(ruler_rect.left());
+                if label_x >= next_label_x && galley.size().x <= ruler_rect.width() {
+                    next_label_x = label_x + galley.size().x + 8.0;
+                    ruler_painter.galley(
+                        Pos2::new(label_x, ruler_rect.top() + 2.0),
+                        galley,
+                        theme.on_surface_variant,
+                    );
+                }
             }
         }
         t_tick += tick_step;
     }
 
-    let painter = ui.painter();
+    let painter = ui.painter_at(outer);
+    let film = strip.with_max_y(strip.bottom() - 31.0);
+    let trim_top = strip.bottom() - 7.0;
 
     // Filmstrip, or a plain track while frames are still being extracted.
     let rounding = CornerRadius::same(8);
@@ -592,61 +549,56 @@ pub fn render_timeline(
     // As many tiles as fit at the video's own aspect, each showing the frame nearest
     // to its place in the clip, so wide windows get more tiles instead of stretched ones.
     let frames = state.filmstrip.frames();
+    if frames.iter().any(Option::is_none) && state.filmstrip.is_loading() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
     let aspect = (state.orig_width as f32 / state.orig_height.max(1) as f32).clamp(0.5, 3.0);
-    let tiles = ((strip.width() / (strip.height() * aspect)).ceil() as usize).max(1);
-    let tile_w = strip.width() / tiles as f32;
+    let tiles = (film.width() / (film.height() * aspect)).ceil().max(1.0) as usize;
+    let tile_w = film.width() / tiles as f32;
     for i in 0..tiles {
-        let t_tile = view_start + ((i as f32 + 0.5) / tiles as f32) * view_span;
-        let index = ((t_tile / dur) * FRAMES as f32).clamp(0.0, (FRAMES - 1) as f32) as usize;
-        if let Some(Some(path)) = frames.get(index.min(FRAMES - 1)) {
-            let tile = Rect::from_min_size(
-                strip.min + Vec2::new(i as f32 * tile_w, 0.0),
-                Vec2::new(tile_w + 0.5, strip.height()),
-            );
-            // Crop to the tile's aspect so it fills without stretching.
-            let frac = (tile.width() / tile.height() / aspect).min(1.0);
-            let uv = Rect::from_min_max(
-                Pos2::new(0.5 - frac / 2.0, 0.0),
-                Pos2::new(0.5 + frac / 2.0, 1.0),
+        let t = view_start + (i as f32 + 0.5) / tiles as f32 * view_span;
+        let index = ((t / dur * FRAMES as f32) as usize).min(FRAMES - 1);
+        let tile = Rect::from_min_size(
+            film.min + Vec2::new(i as f32 * tile_w, 0.0),
+            Vec2::new(tile_w, film.height()),
+        );
+        if let Some(Some(path)) = frames.get(index) {
+            let ratio = tile.width() / tile.height() / aspect;
+            let uv = Rect::from_center_size(
+                Pos2::new(0.5, 0.5),
+                Vec2::new(ratio.min(1.0), ratio.recip().min(1.0)),
             );
             egui::Image::new(format!("file://{}", path.display()))
                 .uv(uv)
                 .paint_at(ui, tile);
         }
+        if i > 0 {
+            painter.vline(
+                tile.left(),
+                film.y_range(),
+                Stroke::new(1.0, Color32::from_black_alpha(75)),
+            );
+        }
     }
 
-    // Real audio waveform overlay along the bottom of the filmstrip (viewport-aware).
+    let wave = strip.with_min_y(film.bottom() + 1.0).with_max_y(trim_top);
+    painter.rect_filled(wave, 0.0, theme.surface_container);
     let peaks = state.waveform.peaks();
-    if !peaks.is_empty() {
-        let wave_h = (strip.height() * 0.42).max(12.0);
-        let wave_bottom = strip.bottom() - 2.0;
-        painter.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(strip.left(), wave_bottom - wave_h - 2.0),
-                Pos2::new(strip.right(), strip.bottom()),
-            ),
-            0.0,
-            Color32::from_black_alpha(95),
-        );
-        let bars = peaks.len();
-        let start_idx = ((view_start / dur) * bars as f32).floor().max(0.0) as usize;
-        let end_idx = (((view_end / dur) * bars as f32).ceil() as usize).min(bars);
-        let visible_bars = end_idx.saturating_sub(start_idx).max(1);
-        let bar_w = (strip.width() / visible_bars as f32).max(1.5);
-        let wave_color = theme.primary.linear_multiply(0.88);
-        for (idx, &peak) in peaks[start_idx..end_idx].iter().enumerate() {
-            let bucket = start_idx + idx;
-            let t_bucket = (bucket as f32 / bars as f32) * dur;
-            let x = x_of(t_bucket);
-            if x < strip.left() - bar_w || x > strip.right() {
-                continue;
-            }
-            let h = (peak * wave_h).max(1.5);
-            let bar_rect = Rect::from_min_max(
-                Pos2::new(x.max(strip.left()), wave_bottom - h),
-                Pos2::new((x + bar_w * 0.85).min(strip.right()), wave_bottom),
+    let wave_painter = painter.with_clip_rect(wave);
+    let buckets = peaks.len() as f32;
+    for (i, peak) in peaks.into_iter().enumerate() {
+        let left = x_of(i as f32 / buckets * dur);
+        let right = x_of((i + 1) as f32 / buckets * dur);
+        if right >= wave.left() && left <= wave.right() && peak.is_finite() {
+            let half_height = peak.clamp(0.0, 1.0) * (wave.height() / 2.0 - 3.0);
+            wave_painter.rect_filled(
+                Rect::from_center_size(
+                    Pos2::new((left + right) / 2.0, wave.center().y),
+                    Vec2::new((right - left) * 0.85, (2.0 * half_height).max(1.0)),
+                ),
+                0.0,
+                theme.primary.gamma_multiply(0.75),
             );
-            painter.rect_filled(bar_rect, 1.0, wave_color);
         }
     }
 
@@ -657,7 +609,10 @@ pub fn render_timeline(
     let dim = Color32::from_black_alpha(150);
     if x_in > strip.left() {
         painter.rect_filled(
-            Rect::from_min_max(strip.min, Pos2::new(x_in, strip.bottom())),
+            Rect::from_min_max(
+                strip.min,
+                Pos2::new(x_in.min(strip.right()), strip.bottom()),
+            ),
             CornerRadius {
                 nw: 8,
                 sw: 8,
@@ -669,7 +624,7 @@ pub fn render_timeline(
     }
     if x_out < strip.right() {
         painter.rect_filled(
-            Rect::from_min_max(Pos2::new(x_out, strip.top()), strip.max),
+            Rect::from_min_max(Pos2::new(x_out.max(strip.left()), strip.top()), strip.max),
             CornerRadius {
                 nw: 0,
                 sw: 0,
@@ -683,12 +638,15 @@ pub fn render_timeline(
     // Decide what a press grabs: the nearest handle within reach, otherwise the playhead.
     let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
     let near = |x: f32| {
-        pointer
-            .map(|p| {
-                (p.x - x).abs() < 12.0 && p.y > strip.top() - 8.0 && p.y < strip.bottom() + 8.0
-            })
+        let pos = if resp.drag_started() {
+            ui.input(|i| i.pointer.press_origin()).or(pointer)
+        } else {
+            pointer
+        };
+        pos.map(|p| (p.x - x).abs() < 12.0 && p.y > strip.top() - 8.0 && p.y < strip.bottom() + 8.0)
             .unwrap_or(false)
     };
+    let press = ui.input(|i| i.pointer.press_origin()).or(pointer);
     if resp.drag_started() || (resp.clicked() && state.active_drag.is_none()) {
         let target = if near(x_in)
             && (!near(x_out) || pointer.map(|p| p.x < (x_in + x_out) / 2.0).unwrap_or(true))
@@ -699,17 +657,17 @@ pub fn render_timeline(
             state.push_undo();
             TimelineDragTarget::MarkOut
         } else if resp.drag_started()
-            && pointer
+            && press
                 .map(|p| {
                     p.x > x_in + 12.0
                         && p.x < x_out - 12.0
-                        && p.y > strip.top() - 8.0
-                        && p.y < strip.bottom() + 8.0
+                        && p.y >= trim_top
+                        && p.y <= strip.bottom()
                 })
                 .unwrap_or(false)
         {
             state.push_undo();
-            let anchor_secs = pointer.map(|p| secs_of(p.x)).unwrap_or(0.0);
+            let anchor_secs = press.map(|p| secs_of(p.x)).unwrap_or(0.0);
             TimelineDragTarget::Selection {
                 anchor_secs,
                 orig_start: state.trim_start.as_secs_f32(),
@@ -721,7 +679,7 @@ pub fn render_timeline(
         state.active_drag = Some(target);
     }
     if let (Some(target), Some(p)) = (state.active_drag, pointer) {
-        if resp.dragged() || resp.clicked() || resp.drag_started() {
+        if resp.dragged() || resp.clicked() || resp.drag_stopped() {
             let mut t = secs_of(p.x);
             if state.snap_enabled && !matches!(target, TimelineDragTarget::Playhead) {
                 let mut snap_candidates: Vec<f32> = all_marks(state)
@@ -774,23 +732,37 @@ pub fn render_timeline(
         state.active_drag = None;
     }
 
+    let x_in = x_of(state.trim_start.as_secs_f32());
+    let x_out = x_of(state.trim_end.as_secs_f32());
+
     // Selection frame.
     let sel = Rect::from_min_max(
         Pos2::new(x_in, strip.top()),
         Pos2::new(x_out, strip.bottom()),
-    );
-    painter.rect_stroke(
-        sel,
-        CornerRadius::same(6),
-        Stroke::new(2.5_f32, theme.primary),
-        egui::StrokeKind::Middle,
-    );
+    )
+    .intersect(strip);
+    if sel.is_positive() {
+        painter.rect_filled(
+            sel.with_min_y(trim_top),
+            0.0,
+            theme.primary.gamma_multiply(0.5),
+        );
+        painter.rect_stroke(
+            sel,
+            CornerRadius::same(6),
+            Stroke::new(2.5_f32, theme.primary),
+            egui::StrokeKind::Middle,
+        );
+    }
 
     // Handles grow a bit when hovered or dragged.
     for (x, target) in [
         (x_in, TimelineDragTarget::MarkIn),
         (x_out, TimelineDragTarget::MarkOut),
     ] {
+        if x < strip.left() - 0.1 || x > strip.right() + 0.1 {
+            continue;
+        }
         let active = state.active_drag == Some(target) || near(x);
         let t = ease_out(
             ui.ctx().animate_bool_with_time(
@@ -828,6 +800,9 @@ pub fn render_timeline(
     // kills as a crosshair badge at the top of the strip.
     for (m, source) in all_marks(state) {
         let x = x_of(m as f32);
+        if x < strip.left() || x > strip.right() {
+            continue;
+        }
         let color = source.color(theme);
         painter.line_segment(
             [Pos2::new(x, strip.top()), Pos2::new(x, strip.bottom())],
@@ -836,7 +811,7 @@ pub fn render_timeline(
         if source == MarkSource::Kill {
             let c = Pos2::new(x, strip.top() + 11.0);
             painter.circle_filled(c, 9.0, theme.error);
-            draw_vector_icon(painter, c, 14.0, IconKind::Crosshair, theme.on_error);
+            draw_vector_icon(&painter, c, 14.0, IconKind::Crosshair, theme.on_error);
             continue;
         }
         let own = source == MarkSource::Marker;
@@ -859,27 +834,25 @@ pub fn render_timeline(
 
     // Playhead.
     let x_now = x_of(state.current_time.as_secs_f32());
-    let playhead_bottom = if num_overlays > 0 {
-        strip.bottom() + 24.0 + num_overlays as f32 * (lane_h + lane_gap)
-    } else {
-        strip.bottom() + 4.0
-    };
-    painter.line_segment(
-        [
-            Pos2::new(x_now, strip.top() - 4.0),
-            Pos2::new(x_now, playhead_bottom),
-        ],
-        Stroke::new(2.0_f32, Color32::WHITE),
-    );
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(x_now - 6.0, strip.top() - 8.0),
-            Pos2::new(x_now + 6.0, strip.top() - 8.0),
-            Pos2::new(x_now, strip.top() - 1.0),
-        ],
-        Color32::WHITE,
-        Stroke::NONE,
-    ));
+    let playhead_bottom = strip.bottom() + 4.0;
+    if (strip.left()..=strip.right()).contains(&x_now) {
+        painter.line_segment(
+            [
+                Pos2::new(x_now, strip.top() - 4.0),
+                Pos2::new(x_now, playhead_bottom),
+            ],
+            Stroke::new(2.0_f32, Color32::WHITE),
+        );
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(x_now - 6.0, strip.top() - 8.0),
+                Pos2::new(x_now + 6.0, strip.top() - 8.0),
+                Pos2::new(x_now, strip.top() - 1.0),
+            ],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
+    }
 
     // Hover guide with the time under the cursor.
     if let Some(p) = resp.hover_pos() {
@@ -892,10 +865,7 @@ pub fn render_timeline(
         let label = format_time(Duration::from_secs_f32(secs_of(p.x)));
         let galley = painter.layout_no_wrap(label, FontId::monospace(11.0), theme.on_surface);
         let bubble = Rect::from_center_size(
-            Pos2::new(
-                p.x.clamp(strip.left() + 30.0, strip.right() - 30.0),
-                strip.top() - 14.0,
-            ),
+            Pos2::new(p.x.clamp(strip.left(), strip.right()), strip.top() - 14.0),
             galley.size() + Vec2::new(10.0, 4.0),
         );
         painter.rect_filled(
@@ -910,34 +880,9 @@ pub fn render_timeline(
         );
     }
 
-    // Second ruler.
-    let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0]
-        .into_iter()
-        .find(|s| strip.width() / (dur / s) >= 60.0)
-        .unwrap_or(600.0);
-    let mut ruler_t = 0.0;
-    while ruler_t <= dur + 0.001 {
-        let x = x_of(ruler_t);
-        painter.line_segment(
-            [
-                Pos2::new(x, strip.bottom() + 5.0),
-                Pos2::new(x, strip.bottom() + 9.0),
-            ],
-            Stroke::new(1.0_f32, theme.outline),
-        );
-        painter.text(
-            Pos2::new(x, strip.bottom() + 11.0),
-            Align2::CENTER_TOP,
-            format!("{}:{:02}", (ruler_t as u32) / 60, (ruler_t as u32) % 60),
-            FontId::proportional(10.0),
-            theme.outline,
-        );
-        ruler_t += step;
-    }
-
     // Overlay lanes under the filmstrip and ruler
     if num_overlays > 0 {
-        let lanes_start_y = strip.bottom() + 24.0;
+        let lanes_start_y = strip.bottom() + 7.0;
         let dur_f64 = dur as f64;
         for (i, overlay) in state.export.overlays.iter_mut().enumerate() {
             let lane_y = lanes_start_y + i as f32 * (lane_h + lane_gap);
@@ -959,10 +904,11 @@ pub fn render_timeline(
                 egui::StrokeKind::Middle,
             );
 
+            let painter = painter.with_clip_rect(lane_rect);
             let is_sel = state.export.selected == Some(i);
 
             // Clamp overlay timings to clip
-            overlay.start = overlay.start.clamp(0.0, dur_f64);
+            overlay.start = overlay.start.clamp(0.0, dur_f64 - 0.05);
             overlay.end = overlay.end.clamp(overlay.start + 0.05, dur_f64);
 
             let x_start = x_of(overlay.start as f32);
@@ -1078,7 +1024,7 @@ pub fn render_timeline(
 
             // 2. Band body click and drag -> moves both start and end, keeping length
             let body_resp = ui.interact(
-                band_rect,
+                band_rect.intersect(lane_rect),
                 ui.scope_id().with("lane_body").with(i),
                 Sense::click_and_drag(),
             );
@@ -1086,7 +1032,7 @@ pub fn render_timeline(
                 state.export.selected = Some(i);
             }
             if body_resp.dragged() {
-                let dt = (body_resp.drag_delta().x / strip.width()) as f64 * dur_f64;
+                let dt = (body_resp.drag_delta().x / strip.width()) as f64 * f64::from(view_span);
                 let len = overlay.end - overlay.start;
                 overlay.start = (overlay.start + dt).clamp(0.0, (dur_f64 - len).max(0.0));
                 overlay.end = overlay.start + len;
@@ -1103,7 +1049,7 @@ pub fn render_timeline(
                 Vec2::new(10.0, lane_rect.height()),
             );
             let left_resp = ui.interact(
-                left_hit,
+                left_hit.intersect(lane_rect),
                 ui.scope_id().with("lane_lh").with(i),
                 Sense::click_and_drag(),
             );
@@ -1111,7 +1057,7 @@ pub fn render_timeline(
                 state.export.selected = Some(i);
             }
             if left_resp.dragged() {
-                let dt = (left_resp.drag_delta().x / strip.width()) as f64 * dur_f64;
+                let dt = (left_resp.drag_delta().x / strip.width()) as f64 * f64::from(view_span);
                 overlay.start = (overlay.start + dt).clamp(0.0, overlay.end - 0.05);
                 state.export.selected = Some(i);
                 seek = Some(Duration::from_secs_f64(overlay.start));
@@ -1126,7 +1072,7 @@ pub fn render_timeline(
                 Vec2::new(10.0, lane_rect.height()),
             );
             let right_resp = ui.interact(
-                right_hit,
+                right_hit.intersect(lane_rect),
                 ui.scope_id().with("lane_rh").with(i),
                 Sense::click_and_drag(),
             );
@@ -1134,7 +1080,7 @@ pub fn render_timeline(
                 state.export.selected = Some(i);
             }
             if right_resp.dragged() {
-                let dt = (right_resp.drag_delta().x / strip.width()) as f64 * dur_f64;
+                let dt = (right_resp.drag_delta().x / strip.width()) as f64 * f64::from(view_span);
                 overlay.end = (overlay.end + dt).clamp(overlay.start + 0.05, dur_f64);
                 state.export.selected = Some(i);
                 seek = Some(Duration::from_secs_f64(overlay.end));
@@ -1156,19 +1102,11 @@ mod tests {
     fn test_build_filmstrip_args() {
         let video = Path::new("C:\\Videos\\clip.mp4");
         let out = Path::new("C:\\Cache\\00.jpg");
-        let args = build_filmstrip_args(12.34, video, out, None, true);
-        assert!(args.contains(&"-skip_frame".to_string()));
-        assert!(args.contains(&"nokey".to_string()));
-        assert!(args.contains(&"12.34".to_string()));
-        assert!(args.contains(&"scale=-2:120".to_string()));
+        let args = build_filmstrip_args(12.34, video, out);
+        assert!(args
+            .iter()
+            .any(|arg| arg.starts_with("scale=-2:120:out_range=full")));
         assert_eq!(args.last().unwrap(), &out.to_string_lossy().to_string());
-
-        let vaapi_args = build_filmstrip_args(12.34, video, out, Some("/dev/dri/renderD128"), true);
-        assert!(vaapi_args.contains(&"-hwaccel".to_string()));
-        assert!(vaapi_args.contains(&"vaapi".to_string()));
-        assert!(vaapi_args.contains(&"-hwaccel_device".to_string()));
-        assert!(vaapi_args.contains(&"/dev/dri/renderD128".to_string()));
-        assert!(vaapi_args.contains(&"scale=-2:120".to_string()));
     }
 
     #[test]

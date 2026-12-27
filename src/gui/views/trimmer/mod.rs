@@ -151,6 +151,13 @@ pub fn render_player(
                 Sense::drag(),
             );
             if resize_resp.hovered() || resize_resp.dragged() {
+                ui.painter().line_segment(
+                    [
+                        resize_rect.center() - Vec2::new(14.0, 0.0),
+                        resize_rect.center() + Vec2::new(14.0, 0.0),
+                    ],
+                    Stroke::new(2.0, theme.outline),
+                );
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
             }
             if resize_resp.dragged() {
@@ -189,26 +196,31 @@ pub fn render_player(
                 if m3_small_button(ui, theme, "Set In (I)").clicked() {
                     let pos = state.live_time();
                     if pos < state.trim_end {
+                        state.push_undo();
                         state.trim_start = pos;
                     }
                 }
                 if m3_small_button(ui, theme, "Set Out (O)").clicked() {
                     let pos = state.live_time();
                     if pos > state.trim_start {
+                        state.push_undo();
                         state.trim_end = pos;
                     }
                 }
                 if m3_small_button(ui, theme, "Last 15s").clicked() {
                     let end = state.duration;
+                    state.push_undo();
                     state.trim_end = end;
                     state.trim_start = end.saturating_sub(Duration::from_secs(15));
                 }
                 if m3_small_button(ui, theme, "Last 30s").clicked() {
                     let end = state.duration;
+                    state.push_undo();
                     state.trim_end = end;
                     state.trim_start = end.saturating_sub(Duration::from_secs(30));
                 }
                 if m3_small_button(ui, theme, "Reset").clicked() {
+                    state.push_undo();
                     state.trim_start = Duration::ZERO;
                     state.trim_end = state.duration;
                 }

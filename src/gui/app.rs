@@ -18,7 +18,7 @@ use super::theme::{apply_theme, M3Shapes, MonetPaletteKind, MonetTheme};
 use super::views::about_view::render_about;
 use super::views::home_view::render_home;
 use super::views::library_view::{render_favorites, render_library, render_sessions, ClipMetadata};
-use super::views::player_view::{render_fullscreen, render_player, PlayerState};
+use super::views::trimmer::{render_fullscreen, render_player, PlayerState};
 use super::views::settings_view::{render_settings, SettingsHardwareContext};
 
 /// ~144 frames a second at most.

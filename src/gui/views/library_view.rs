@@ -13,7 +13,7 @@ use crate::gui::components::input::m3_search_input;
 use crate::gui::components::motion::m3_switch_labeled;
 use crate::gui::components::thumb::clip_thumbnail;
 use crate::gui::theme::{M3Shapes, M3Typography, MonetTheme};
-use crate::gui::views::player_view::PlayerState;
+use crate::gui::views::trimmer::PlayerState;
 
 pub use crate::clip_index::{ClipMetadata, MediaKind};
 

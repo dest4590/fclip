@@ -214,24 +214,36 @@ pub fn run_daemon() -> anyhow::Result<()> {
 
     // Game watcher: starts/stops the buffer in game mode and applies per-game profiles.
     let recorder_games = Arc::clone(&recorder);
-    std::thread::spawn(move || loop {
-        let games = match recorder_games.lock() {
-            Ok(rec) => {
-                if rec.follows_game() {
-                    crate::focus::start();
+    std::thread::spawn(move || {
+        let mut tracked: Option<crate::hardware::game_detector::DetectedGame> = None;
+        loop {
+            let games = match recorder_games.lock() {
+                Ok(rec) => {
+                    if rec.follows_game() {
+                        crate::focus::start();
+                    }
+                    rec.config().games.clone()
                 }
-                rec.config().games.clone()
+                Err(_) => return,
+            };
+            // Detection reads /proc; do it without holding the recorder lock.
+            use crate::hardware::{game_detector, procs};
+            // Keep the game across focus changes while its process is still running.
+            if !tracked
+                .as_ref()
+                .and_then(|g| g.pid)
+                .is_some_and(|pid| !procs::cmdline(pid).is_empty())
+            {
+                tracked = game_detector::detect_current_game(&games);
             }
-            Err(_) => return,
-        };
-        // Detection reads /proc; do it without holding the recorder lock.
-        let game = crate::hardware::game_detector::detect_current_game(&games);
-        crate::focus::update_game(game.as_ref().and_then(|g| g.pid), &games);
-        let game = game.map(|g| g.name);
-        if let Ok(mut rec) = recorder_games.lock() {
-            rec.on_game_tick(game);
+            let game = tracked.as_ref();
+            crate::focus::update_game(game.and_then(|g| g.pid), &games);
+            let game = game.map(|g| g.name.clone());
+            if let Ok(mut rec) = recorder_games.lock() {
+                rec.on_game_tick(game);
+            }
+            std::thread::sleep(Duration::from_secs(3));
         }
-        std::thread::sleep(Duration::from_secs(3));
     });
 
     // Watchdog: restarts gpu-screen-recorder if it crashes (driver reset, monitor hotplug, ...).

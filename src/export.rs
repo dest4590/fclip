@@ -1553,7 +1553,11 @@ pub fn build_args_with_overlays(
             &overlay_input_map,
         )
     } else {
-        plan_audio(&req.audio, audio_tracks, single_track || req.audio.merge_audio_tracks)
+        plan_audio(
+            &req.audio,
+            audio_tracks,
+            single_track || req.audio.merge_audio_tracks,
+        )
     };
 
     if req.preset == ExportPreset::Gif {
@@ -2192,7 +2196,9 @@ mod tests {
 
     #[test]
     fn fast_export_copies_all_audio_tracks() {
-        let args = build_args(&req(ExportPreset::Fast), 2, 1.0, Path::new("/v/out.mp4"));
+        let mut request = req(ExportPreset::Fast);
+        request.audio.merge_audio_tracks = false;
+        let args = build_args(&request, 2, 1.0, Path::new("/v/out.mp4"));
         let joined = args.join(" ");
         assert!(joined.contains("-ss 1.500 -t 10.000 -i /v/in.mp4"));
         assert!(joined.contains("-c:v copy"));
@@ -2215,6 +2221,7 @@ mod tests {
             mic_volume: vol,
             normalize,
             tracks: Vec::new(),
+            merge_audio_tracks: false,
         };
         assert_eq!(
             plan_audio(&mix(true, true, 1.0, false), 2, false),
@@ -2356,6 +2363,7 @@ mod tests {
             mic_volume: 2.5,
             normalize: false,
             tracks: Vec::new(),
+            merge_audio_tracks: false,
         };
         let args = build_args_for(H264Encoder::X264, &r, 2, 1.0, Path::new("/v/out.mp4"));
         let joined = args.join(" ");
@@ -3023,6 +3031,7 @@ mod tests {
             mic_volume: 1.0,
             normalize: false,
             tracks: Vec::new(),
+            merge_audio_tracks: false,
         };
         r.overlays = vec![
             Overlay {
